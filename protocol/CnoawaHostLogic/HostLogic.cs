@@ -118,10 +118,15 @@ namespace Cnoawa.Host
         {
             if (_watchers.Remove(player.TransportId))
             {
+                _liveViewers.Remove(player.TransportId);
                 AnnounceWatchers();
                 return;
             }
             if (!_players.Remove(player.TransportId)) return;
+            EndFeed(player.PlayerId);
+            _feeds.Remove(player.PlayerId);
+            _demand.Remove(player.PlayerId);
+            _lastStandings.Remove(player.PlayerId);
             _touchRates.Remove(player.PlayerId);
 
             _readyState.Remove(player.PlayerId);
@@ -224,7 +229,13 @@ namespace Cnoawa.Host
             lock (_stateLock)
             {
                 // 观众和已离开的连接不能推动状态机。LAN 自己的消息也映射到最初加入的玩家。
-                if (_disposed || !_players.TryGetValue(sender.TransportId, out var member)) return;
+                if (_disposed) return;
+                if (_watchers.TryGetValue(sender.TransportId, out var watcher))
+                {
+                    HandleWatcher(watcher, type, payload, receivedMs.GetValueOrDefault());
+                    return;
+                }
+                if (!_players.TryGetValue(sender.TransportId, out var member)) return;
                 sender = member;
                 if (_waitingForScenes && type != MessageType.ClockProbe && type != MessageType.SceneReady &&
                     type != MessageType.LeaveRoom && type != MessageType.Kick) return;
@@ -271,6 +282,14 @@ namespace Cnoawa.Host
                     case MessageType.GameplayLoaded:
                         if (State == RoomState.Playing && !_lastComboTime.ContainsKey(sender.PlayerId))
                             _lastComboTime[sender.PlayerId] = NowMs;
+                        break;
+
+                    case MessageType.LiveStart:
+                    case MessageType.LiveHistory:
+                    case MessageType.LiveFrames:
+                    case MessageType.LiveScore:
+                    case MessageType.LiveEnd:
+                        PublishLive(sender, type, payload);
                         break;
 
                     case MessageType.TouchFrame:
@@ -490,6 +509,7 @@ namespace Cnoawa.Host
             _waitingForScenes = _players.Values.All(p => _clockPeers.Contains(p.PlayerId));
             UpdateStartStatus();
             SetState(RoomState.Playing);
+            BroadcastLiveStatus();
             Broadcast(MessageType.GameStart, new StateChangeMessage { State = (byte)RoomState.Playing });
         }
 
@@ -525,6 +545,7 @@ namespace Cnoawa.Host
                 bool loaded = _lastComboTime.TryGetValue(p.PlayerId, out var last);
                 if (loaded ? now - last < ScoreDeadlineMs : now - _phaseStart < StartClock.LoadTimeoutMs) continue;
                 _finishedPlayers.Add(p.PlayerId);
+                EndFeed(p.PlayerId);
                 Broadcast(MessageType.RoomNotice, new RoomNoticeMessage { Reason = RoomNotice.PlayerTimedOut, PlayerId = p.PlayerId });
             }
             CheckAllFinished();
@@ -571,6 +592,7 @@ namespace Cnoawa.Host
             var msg = _serializer.Deserialize<PlayerFinishedMessage>(payload);
             if (msg == null || !_finishedPlayers.Add(sender.PlayerId)) return;
 
+            EndFeed(sender.PlayerId);
             msg.PlayerId = sender.PlayerId;
             _finishedData[sender.PlayerId] = msg;
             BroadcastExcept(sender.TransportId, MessageType.PlayerFinished, msg);
@@ -740,18 +762,20 @@ namespace Cnoawa.Host
             }
         }
 
+        SnapshotPlayer[] SnapshotPlayers() => _players.Values.Select(p => new SnapshotPlayer
+        {
+            PlayerId = p.PlayerId,
+            UserId = p.UserId,
+            IsReady = State == RoomState.Downloading ? _readyForPlay.Contains(p.PlayerId)
+                : _readyState.TryGetValue(p.PlayerId, out var r) && r,
+            DownloadProgress = _downloadProgress.TryGetValue(p.PlayerId, out var prog) ? prog : 0f
+        }).ToArray();
+
         void BroadcastSnapshot()
         {
             var hostPlayerId = Creator?.PlayerId ?? (byte)0;
-            var players = _players.Values.Select(p => new SnapshotPlayer
-            {
-                PlayerId = p.PlayerId,
-                UserId = p.UserId,
-                IsReady = State == RoomState.Downloading
-                    ? _readyForPlay.Contains(p.PlayerId)
-                    : _readyState.TryGetValue(p.PlayerId, out var r) && r,
-                DownloadProgress = _downloadProgress.TryGetValue(p.PlayerId, out var prog) ? prog : 0f
-            }).ToArray();
+            var players = SnapshotPlayers();
+            if (State == RoomState.Downloading) BroadcastLiveStatus(players);
 
             foreach (var p in _players.Values)
             {
@@ -783,6 +807,7 @@ namespace Cnoawa.Host
                 Complete = _downloadProgress.TryGetValue(p.PlayerId, out var c) && c >= 1f
             }).ToArray();
             Broadcast(MessageType.DownloadStatus, new DownloadStatusMessage { Players = status });
+            BroadcastLiveStatus();
         }
 
         void Broadcast<T>(MessageType type, T message) where T : class

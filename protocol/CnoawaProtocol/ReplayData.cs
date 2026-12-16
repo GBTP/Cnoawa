@@ -25,7 +25,7 @@ namespace CnoawaProtocol
         public ushort ProtectMs, WrongMs, OverlapMs;
     }
 
-    // 以下逐逻辑帧数据仅写入本地回放。数组可复用，只有 Count 范围内的元素有效。
+    // 逐逻辑帧数据供回放和只读直播共用。原始输入和 TLV 仅保存在本机。数组可复用，只有 Count 范围内的元素有效。
     public sealed class LogicFrame
     {
         public const float MaxTilt = 0.05f;

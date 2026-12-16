@@ -21,6 +21,7 @@ public class NodeConnection : IHostPlayer
 
     long _lastRecv = Environment.TickCount64;
     int _droppedTouches;
+    int _pendingBytes;
     public int DroppedTouchFrames => Volatile.Read(ref _droppedTouches);
     const int HeartbeatTimeoutSec = 30;
     const int PingIntervalSec = 15;
@@ -71,7 +72,7 @@ public class NodeConnection : IHostPlayer
                 var frame = _webSocket == null
                     ? await FrameCodec.ReadFrameAsync(_stream!, headerBuf, payloadBuf, ct)
                     : await FrameCodec.ReadWebSocketAsync(_webSocket, payloadBuf, ct);
-                if (frame == null) break;
+                if (frame == null || _gracefulClose) break;
 
                 Interlocked.Exchange(ref _lastRecv, Environment.TickCount64);
                 var (type, payload) = frame.Value;
@@ -301,7 +302,15 @@ public class NodeConnection : IHostPlayer
             Interlocked.Increment(ref _droppedTouches);
             return;
         }
-        if (!_sendQueue.Writer.TryWrite(frame) && !_cts.IsCancellationRequested && !_gracefulClose)
+        // 成绩是定期快照，优先让位于按放和判定。过载只影响这名观众，客户端通过帧号请求重同步。
+        var type = (MessageType)frame[4];
+        if (type == MessageType.LiveScore && _sendQueue.Reader.Count >= 128) return;
+        if (type is MessageType.LiveFrames or MessageType.LiveHistory &&
+            (_sendQueue.Reader.Count >= 448 || Volatile.Read(ref _pendingBytes) > 7 * 1024 * 1024)) return;
+        Interlocked.Add(ref _pendingBytes, frame.Length);
+        if (_sendQueue.Writer.TryWrite(frame)) return;
+        Interlocked.Add(ref _pendingBytes, -frame.Length);
+        if (!_cts.IsCancellationRequested && !_gracefulClose)
         {
             Console.WriteLine($"[Cnoawa] #{_connId} 发送队列满，断开连接");
             Close();
@@ -316,6 +325,7 @@ public class NodeConnection : IHostPlayer
             {
                 if (_webSocket == null) await _stream!.WriteAsync(frame, ct);
                 else await _webSocket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+                Interlocked.Add(ref _pendingBytes, -frame.Length);
             }
         }
         catch { Close(); return; }
@@ -337,6 +347,12 @@ public class NodeConnection : IHostPlayer
                         return;
                     }
                     await _webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token);
+                    if (IsWatchConnection)
+                    {
+                        // 保持已有的接收循环处理关闭应答，不与它并发读取。
+                        _cts.CancelAfter(1000);
+                        return;
+                    }
                 }
                 catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException or InvalidOperationException) { }
             }
@@ -367,6 +383,12 @@ public class NodeConnection : IHostPlayer
 
     volatile bool _gracefulClose;
     volatile bool _closingProbe;
+
+    internal void FinishWatching()
+    {
+        _cts.CancelAfter(2000);
+        CloseAfterSend();
+    }
 
     public void CloseAfterSend()
     {

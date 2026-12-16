@@ -33,8 +33,11 @@ namespace Cnoawa.Host
             }
         }
 
-        void AnnounceWatchers() =>
+        void AnnounceWatchers()
+        {
             _transport.SendToAll((byte)MessageType.WatchPresence, new[] { (byte)_watchers.Count });
+            UpdateDemand();
+        }
 
         WatchStateMessage WatchState() => new WatchStateMessage
         {
@@ -66,7 +69,8 @@ namespace Cnoawa.Host
                 rate = (now, 0);
             if (rate.Frames >= 90 || !TouchFrame.TryStamp(frame, sender.PlayerId, _round)) return;
             _touchRates[sender.PlayerId] = (rate.Start, rate.Frames + 1);
-            foreach (var watcher in _watchers.Values) watcher.SendRaw((byte)MessageType.TouchFrame, frame);
+            foreach (var watcher in _watchers.Values)
+                if (!_liveViewers.ContainsKey(watcher.TransportId)) watcher.SendRaw((byte)MessageType.TouchFrame, frame);
         }
     }
 }

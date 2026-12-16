@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Cnoawa.Tests;
 
-public class RoomTests
+public partial class RoomTests
 {
     [Theory]
     [InlineData(2, false)]

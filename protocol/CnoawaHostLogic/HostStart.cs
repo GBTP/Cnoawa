@@ -11,6 +11,7 @@ namespace Cnoawa.Host
 
         void ResetStart()
         {
+            ResetLive();
             _clockPeers.Clear();
             _loadedPeers.Clear();
             _waitingForScenes = false;
@@ -52,6 +53,8 @@ namespace Cnoawa.Host
                 status.AudioZeroMs = StartClock.NowMs + StartClock.PreparationMs;
                 foreach (var p in _players.Values) _lastComboTime[p.PlayerId] = (long)status.AudioZeroMs;
             }
+            // 先让选手知道首帧要不要上传，再发决定起播的通知。避免两包跨客户端帧分发而漏录第 0 帧。
+            if (status.AudioZeroMs > 0) StartLive(status.AudioZeroMs);
             Broadcast(MessageType.StartStatus, status);
         }
     }

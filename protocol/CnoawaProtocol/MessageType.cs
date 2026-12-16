@@ -69,6 +69,16 @@ namespace CnoawaProtocol
 
         WatchPresence = 0x58,   // 1 byte，比赛房当前观众数，仅发送给参赛者
 
+        // 完整谱面观战。0x5B、0x5C 是本机 AW01 事件，不能作为网络消息。
+        LiveSelect = 0x60,      // 观众的主视角和一个待切换视角
+        LiveStatus = 0x61,      // 房间时钟和直播版本
+        LiveDemand = 0x62,      // 节点通知选手开始/停止上传
+        LiveStart = 0x63,       // 读谱配置、帧起点和历史条数
+        LiveHistory = 0x64,     // 加入前的判定和按放变化
+        LiveFrames = 0x65,      // 同一选手的连续帧
+        LiveEnd = 0x66,         // 末帧确认或视角中断
+        LiveScore = 0x67,       // 按公共音乐时间采样的全员成绩
+
         // 心跳
         Ping = 0xF0,
         Pong = 0xF1,

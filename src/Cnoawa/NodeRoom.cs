@@ -99,14 +99,14 @@ public class NodeRoom : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        // 服务端特有清理：和原 NodeRoom 一致，先断开每个连接（CurrentRoom=null + Close 强制关），
-        // 再让 HostLogic 清状态。原版用 Close（强制关），不是 CloseAfterSend（优雅关）。
+        // 全员离场后只剩观众，先送完末帧和结算，再发 WebSocket 关闭帧。慢连接有独立期限。
         foreach (var p in _host.AllConnections())
         {
             if (p is NodeConnection conn)
             {
                 conn.CurrentRoom = null;
-                conn.Close();
+                if (conn.IsWatchConnection) conn.FinishWatching();
+                else conn.Close();
             }
         }
         _host.Dispose();

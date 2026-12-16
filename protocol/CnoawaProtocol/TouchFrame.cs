@@ -13,7 +13,7 @@ namespace CnoawaProtocol
         const int Header = 38;
         const int PointBytes = 8;
 
-        // 按需追加版本、标记、颜色数和颜色快照。逻辑帧只允许出现在本地文件。
+        // 按需追加版本、标记、颜色数和颜色快照。旧触点消息不带逻辑帧，LiveBatch 和本地文件单独校验。
         const byte Version = 1, HasLogic = 1, Truncated = 2, HasTilt = 4, HasExtensions = 8;
         const int ExtensionHeader = 4, ColorBytes = 16;
         const int LogicHeader = 16, InputBytes = 20, JudgementBytes = 32;
@@ -167,6 +167,41 @@ namespace CnoawaProtocol
         }
 
         public static bool IsValid(ReadOnlySpan<byte> bytes) => Valid(bytes, true, out _);
+
+        // 只用于协商过的只读直播通道。逐帧输入和本机 TLV 不离开设备。
+        internal static bool InspectLive(ReadOnlySpan<byte> bytes, byte player, int round, out int index, out int hitsAt)
+        {
+            index = hitsAt = 0;
+            if (!Valid(bytes, true, out _) || bytes[0] != player || Get(bytes, 2) != round) return false;
+            int j = Header + bytes[1] * PointBytes;
+            if (j == bytes.Length || (bytes[j + 1] & (HasLogic | HasExtensions)) != HasLogic) return false;
+            bool tilt = (bytes[j + 1] & HasTilt) != 0;
+            int colors = Get16(bytes, j + 2);
+            j += ExtensionHeader + colors * ColorBytes;
+            index = Get(bytes, j);
+            if ((uint)index >= LiveBatch.MaxFrames || Get16(bytes, j + 12) != 0 ||
+                GetFloat(bytes, j + 8) != 1f || Math.Abs(GetFloat(bytes, j + 4)) > 86400000f) return false;
+            hitsAt = j + LogicHeader + (tilt ? sizeof(float) : 0);
+            for (int i = hitsAt; i < bytes.Length; i += JudgementBytes)
+                if (Get(bytes, i + 4) < 0 || Get(bytes, i + 8) < 0 || Get(bytes, i + 20) < 1)
+                    return false;
+            return true;
+        }
+
+        // 只保留判定及必要的时间和计数。回补历史不需要过往触点、颜色和镜头。
+        internal static int CopyHistory(ReadOnlySpan<byte> bytes, int hitsAt, Span<byte> destination)
+        {
+            int j = Header + bytes[1] * PointBytes;
+            int logic = j + ExtensionHeader + Get16(bytes, j + 2) * ColorBytes;
+            bytes.Slice(0, Header).CopyTo(destination);
+            destination[1] = 0;
+            destination[Header] = Version;
+            destination[Header + 1] = HasLogic;
+            Put16(destination, Header + 2, 0);
+            bytes.Slice(logic, LogicHeader).CopyTo(destination.Slice(Header + ExtensionHeader));
+            bytes.Slice(hitsAt).CopyTo(destination.Slice(Header + ExtensionHeader + LogicHeader));
+            return Header + ExtensionHeader + LogicHeader + bytes.Length - hitsAt;
+        }
 
         // 建立回放索引时跳过对象构造，判定导航与完整解码使用同一套校验。
         public static bool TryReadIndex(ReadOnlySpan<byte> bytes, out int round, out byte playerId, out bool hasJudgements)
