@@ -8,6 +8,111 @@ namespace Cnoawa.Tests;
 public class RoomTests
 {
     [Theory]
+    [InlineData(2, false)]
+    [InlineData(16, true)]
+    public void SharedStartWaitsForScenesAndIgnoresSpectatorsAndStaleMessages(int players, bool match)
+    {
+        using var r = new Room(players, match);
+        var watcher = new Peer(90);
+        if (match) Assert.True(r.Host.TryWatch(watcher));
+        r.Play(synchronized: true);
+        var first = r.Peers.First();
+        var last = r.Peers.Last();
+        Assert.True(first.Messages.FindIndex(m => m.Type == MessageType.StartStatus)
+            < first.Messages.FindIndex(m => m.Type == MessageType.GameStart));
+        Assert.Equal(0, first.LastStart().Loaded);
+        foreach (var p in r.Peers.SkipLast(1)) r.Load(p);
+        r.Load(first);
+        r.Load(last, round: 0);
+        r.Load(watcher);
+        r.Send(last, MessageType.GameplayLoaded);
+        r.Send(last, MessageType.ComboUpdate, new ComboUpdateMessage { Score = 1 });
+        r.Finish(last);
+        r.Host.CheckDeadline((long)StartClock.NowMs + 65000);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        Assert.Equal(players - 1, first.LastStart().Loaded);
+        Assert.Equal(0, first.LastStart().AudioZeroMs);
+        Assert.DoesNotContain(first.Messages, m => m.Type is MessageType.RoomNotice or MessageType.PlayerSync);
+        Assert.DoesNotContain(watcher.Messages, m => m.Type is MessageType.StartStatus or MessageType.SyncOffer);
+        double before = StartClock.NowMs;
+        r.Load(last);
+        double after = StartClock.NowMs;
+        double zero = first.LastStart().AudioZeroMs;
+        Assert.InRange(zero, before + 3000, after + 3000);
+        r.Load(last);
+        foreach (var p in r.Peers)
+        {
+            Assert.Equal(players, p.LastStart().Total);
+            Assert.Equal(players, p.LastStart().Loaded);
+            Assert.Equal(zero, p.LastStart().AudioZeroMs);
+            Assert.Equal(players + 1, p.Messages.Count(m => m.Type == MessageType.StartStatus));
+        }
+        r.Host.CheckDeadline((long)zero + 29500);
+        Assert.DoesNotContain(first.Messages, m => m.Type == MessageType.RoomNotice);
+        foreach (var p in r.Peers) r.Finish(p);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+    }
+
+    [Fact]
+    public void SceneWaitFollowsDeparturesAndDoesNotRescheduleAfterCountdownStarts()
+    {
+        using var r = new Room(4);
+        r.Play(synchronized: true);
+        foreach (var p in r.Peers.Skip(1)) r.Load(p);
+        r.Host.RemovePlayer(r.Peers[1]);
+        Assert.Equal(2, r.Peers[2].LastStart().Loaded);
+        Assert.Equal(3, r.Peers[2].LastStart().Total);
+        Assert.Equal(0, r.Peers[2].LastStart().AudioZeroMs);
+        r.Host.RemovePlayer(r.Peers[0]);
+        double zero = r.Peers[2].LastStart().AudioZeroMs;
+        Assert.True(zero > 0);
+        r.Host.RemovePlayer(r.Peers[3]);
+        Assert.Equal(zero, r.Peers[2].LastStart().AudioZeroMs);
+        r.Finish(r.Peers[2]);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SceneFailureOrTimeoutAbortsWithoutScoreAndNextRoundIsIndependent(bool timeout)
+    {
+        using var r = new Room();
+        r.Play(synchronized: true);
+        r.Load(r.Peers[0]);
+        if (timeout) r.Host.CheckDeadline((long)StartClock.NowMs + 91000);
+        else r.Load(r.Peers[1], success: false);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+        foreach (var p in r.Peers)
+        {
+            Assert.Equal(timeout ? RoomNotice.SceneTimeout : RoomNotice.SceneFailed,
+                p.Single<RoomNoticeMessage>(MessageType.RoomNotice).Reason);
+            Assert.DoesNotContain(p.Messages, m => m.Type == MessageType.Results);
+            p.Messages.Clear();
+        }
+        r.Play(synchronized: true);
+        r.Load(r.Peers[0], round: 1);
+        r.Load(r.Peers[1], round: 2);
+        Assert.Equal(1, r.Peers[0].LastStart().Loaded);
+        r.Load(r.Peers[0], round: 2);
+        Assert.True(r.Peers[1].LastStart().AudioZeroMs > 0);
+    }
+
+    [Fact]
+    public void MixedVersionsNeverBlockOnOldClient()
+    {
+        using var r = new Room();
+        r.Vote(1);
+        r.Send(r.Peers[0], MessageType.ClockProbe, new ClockProbeMessage { Round = 1, ClientSentMs = 120 });
+        foreach (var p in r.Peers) r.Send(p, MessageType.DownloadComplete);
+        foreach (var p in r.Peers) r.Send(p, MessageType.Ready, new ReadyMessage { IsReady = true });
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        Assert.All(r.Peers, p => Assert.DoesNotContain(p.Messages, m => m.Type == MessageType.StartStatus));
+        foreach (var p in r.Peers) r.Finish(p);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+    }
+
+    [Theory]
     [InlineData(2, 0)]
     [InlineData(2, 1)]
     [InlineData(4, 0)]
@@ -204,13 +309,24 @@ public class RoomTests
             Send(Peers[0], MessageType.EnterChartSelect);
             foreach (var p in Peers) Send(p, MessageType.ChartVote, new ChartVoteMessage { LevelId = id, LevelName = "test" });
         }
-        public void Play()
+        public void Play(bool synchronized = false)
         {
             Vote(1);
+            if (synchronized)
+            {
+                foreach (var p in Peers)
+                {
+                    int round = p.Single<SyncOfferMessage>(MessageType.SyncOffer).Round;
+                    Send(p, MessageType.ClockProbe, new ClockProbeMessage { Round = round, ClientSentMs = 123 });
+                    Assert.Equal(123, p.Single<ClockProbeMessage>(MessageType.ClockReply).ClientSentMs);
+                }
+            }
             foreach (var p in Peers) Send(p, MessageType.DownloadComplete);
             foreach (var p in Peers) Send(p, MessageType.Ready, new ReadyMessage { IsReady = true });
             Assert.Equal(RoomState.Playing, Host.State);
         }
+        public void Load(Peer p, int round = 1, bool success = true) =>
+            Send(p, MessageType.SceneReady, new SceneReadyMessage { Round = round, Success = success });
         public void Finish(Peer p) => Send(p, MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 15000 });
         public void Dispose() => Host.Dispose();
     }
@@ -225,6 +341,8 @@ public class RoomTests
         public void SendEmpty(byte type) => SendRaw(type, []);
         public void SendError(int code, string message) => throw new Exception(message);
         public void Kick() => throw new Exception("kick");
+        public StartStatusMessage LastStart() => MemoryPackSerializer.Deserialize<StartStatusMessage>(
+            Messages.Last(m => m.Type == MessageType.StartStatus).Payload)!;
         public T Single<T>(MessageType type) => MemoryPackSerializer.Deserialize<T>(
             Assert.Single(Messages, m => m.Type == type).Payload)!;
     }

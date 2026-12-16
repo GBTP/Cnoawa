@@ -144,7 +144,9 @@ namespace Cnoawa.Host
             {
                 _finishedPlayers.Remove(player.PlayerId);
                 _lastComboTime.Remove(player.PlayerId);
-                CheckAllFinished();
+                _loadedPeers.Remove(player.PlayerId);
+                if (_waitingForScenes) UpdateStartStatus();
+                else CheckAllFinished();
             }
             else if (State == RoomState.ChartSelect)
             {
@@ -216,15 +218,24 @@ namespace Cnoawa.Host
                 player.SendRaw((byte)MessageType.WatchPresence, new[] { (byte)_watchers.Count });
         }
 
-        public void HandleMessage(IHostPlayer sender, MessageType type, byte[] payload)
+        public void HandleMessage(IHostPlayer sender, MessageType type, byte[] payload, double? receivedMs = null)
         {
+            if (type == MessageType.ClockProbe) receivedMs ??= StartClock.NowMs;
             lock (_stateLock)
             {
                 // 观众和已离开的连接不能推动状态机。LAN 自己的消息也映射到最初加入的玩家。
                 if (_disposed || !_players.TryGetValue(sender.TransportId, out var member)) return;
                 sender = member;
+                if (_waitingForScenes && type != MessageType.ClockProbe && type != MessageType.SceneReady &&
+                    type != MessageType.LeaveRoom && type != MessageType.Kick) return;
                 switch (type)
                 {
+                    case MessageType.ClockProbe:
+                        ReplyToProbe(sender, payload, receivedMs.GetValueOrDefault());
+                        break;
+                    case MessageType.SceneReady:
+                        HandleSceneReady(sender, payload);
+                        break;
                     case MessageType.LeaveRoom:
                         break;
 
@@ -426,10 +437,8 @@ namespace Cnoawa.Host
         }
 
         const int DownloadDeadlineMs = 180000;
-        const int LoadingDeadlineMs = 90000;
         const int ScoreDeadlineMs = 30000;
-        static long NowMs => (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
-            (1000.0 / System.Diagnostics.Stopwatch.Frequency));
+        static long NowMs => (long)StartClock.NowMs;
         long _phaseStart;
         CancellationTokenSource? _readyPhaseCts;
         CancellationTokenSource? _deadlineCts;
@@ -477,6 +486,9 @@ namespace Cnoawa.Host
             _lastComboTime.Clear();
             _lastReportedScore.Clear();
             _lastReportedMaxCombo.Clear();
+            // 旧版不响应 SyncOffer。仅全员支持时启用同步，进场前先通知所有人要等待。
+            _waitingForScenes = _players.Values.All(p => _clockPeers.Contains(p.PlayerId));
+            UpdateStartStatus();
             SetState(RoomState.Playing);
             Broadcast(MessageType.GameStart, new StateChangeMessage { State = (byte)RoomState.Playing });
         }
@@ -501,11 +513,17 @@ namespace Cnoawa.Host
             if (State == RoomState.Downloading && _readyPhaseCts == null && now - _phaseStart >= DownloadDeadlineMs)
                 AbortRound(RoomNotice.DownloadTimeout);
             if (State != RoomState.Playing) return;
+            if (_waitingForScenes)
+            {
+                if (now - _phaseStart >= StartClock.LoadTimeoutMs)
+                    AbortRound(RoomNotice.SceneTimeout);
+                return;
+            }
             foreach (var p in _players.Values)
             {
                 if (_finishedPlayers.Contains(p.PlayerId)) continue;
                 bool loaded = _lastComboTime.TryGetValue(p.PlayerId, out var last);
-                if (loaded ? now - last < ScoreDeadlineMs : now - _phaseStart < LoadingDeadlineMs) continue;
+                if (loaded ? now - last < ScoreDeadlineMs : now - _phaseStart < StartClock.LoadTimeoutMs) continue;
                 _finishedPlayers.Add(p.PlayerId);
                 Broadcast(MessageType.RoomNotice, new RoomNoticeMessage { Reason = RoomNotice.PlayerTimedOut, PlayerId = p.PlayerId });
             }
@@ -645,6 +663,9 @@ namespace Cnoawa.Host
             _selectingRandom = false;
             _phaseStart = NowMs;
             State = state;
+            if (state == RoomState.Lobby || state == RoomState.ChartSelect) ResetStart();
+            if (state == RoomState.Downloading)
+                Broadcast(MessageType.SyncOffer, new SyncOfferMessage { Round = _round });
             Broadcast(MessageType.StateChange, new StateChangeMessage { State = (byte)state });
 
             if (state == RoomState.Downloading || state == RoomState.Playing)

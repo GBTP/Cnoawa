@@ -45,6 +45,8 @@ namespace Cnoawa.Host
     public interface ITransport
     {
         bool IsConnected { get; }
+        /// <summary>当前分发的对时或起播消息在接收线程的到达时刻，单位为单调毫秒。</summary>
+        double ReceivedMs { get; }
 
         /// <summary>连接建立。在主线程 Tick 里触发。</summary>
         event Action OnConnected;

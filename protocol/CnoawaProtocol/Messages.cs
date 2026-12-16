@@ -186,6 +186,38 @@ namespace CnoawaProtocol
     // === 游玩同步 ===
 
     [MemoryPackable]
+    public partial class SyncOfferMessage
+    {
+        public int Round { get; set; }
+    }
+
+    [MemoryPackable]
+    public partial class ClockProbeMessage
+    {
+        public int Round { get; set; }
+        public double ClientSentMs { get; set; }
+        public double HostReceivedMs { get; set; }
+        public double HostSentMs { get; set; }
+    }
+
+    [MemoryPackable]
+    public partial class SceneReadyMessage
+    {
+        public int Round { get; set; }
+        public bool Success { get; set; }
+    }
+
+    [MemoryPackable]
+    public partial class StartStatusMessage
+    {
+        public int Round { get; set; }
+        public int Loaded { get; set; }
+        public int Total { get; set; }
+        // 0 表示仍在等待。正值为房主单调时钟上的音频零点。
+        public double AudioZeroMs { get; set; }
+    }
+
+    [MemoryPackable]
     public partial class CountdownMessage
     {
         public int Seconds { get; set; }
@@ -262,7 +294,9 @@ namespace CnoawaProtocol
         RandomUnavailable = 1,
         DownloadFailed = 2,
         DownloadTimeout = 3,
-        PlayerTimedOut = 4
+        PlayerTimedOut = 4,
+        SceneFailed = 5,
+        SceneTimeout = 6
     }
 
     [MemoryPackable]

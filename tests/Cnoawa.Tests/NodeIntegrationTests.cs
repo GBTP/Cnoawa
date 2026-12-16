@@ -104,6 +104,10 @@ public sealed class NodeIntegrationTests
             foreach (var p in new[] { creator, guest })
             {
                 Assert.Equal(42, (await p.Expect<ChartResultMessage>(MessageType.ChartResult)).LevelId);
+                var offer = await p.Expect<SyncOfferMessage>(MessageType.SyncOffer);
+                p.Clock.Reset(offer.Round);
+                await p.Send(MessageType.ClockProbe, p.Clock.Probe(StartClock.NowMs)!);
+                p.Clock.Observe(await p.Expect<ClockProbeMessage>(MessageType.ClockReply), StartClock.NowMs);
                 await p.Send(MessageType.DownloadComplete);
             }
             foreach (var p in new[] { creator, guest })
@@ -111,8 +115,32 @@ public sealed class NodeIntegrationTests
                 await p.Expect(MessageType.Countdown);
                 await p.Send(MessageType.Ready, new ReadyMessage { IsReady = true });
             }
-            await guest.Expect(MessageType.GameStart);
-            await creator.Expect(MessageType.GameStart);
+            foreach (var p in new[] { creator, guest })
+            {
+                p.Clock.Apply(await p.Expect<StartStatusMessage>(MessageType.StartStatus), StartClock.NowMs);
+                await p.Expect(MessageType.GameStart);
+                Assert.True(p.Clock.Waiting);
+            }
+            var ready = new SceneReadyMessage { Round = creator.Clock.Round, Success = true };
+            await creator.Send(MessageType.SceneReady, ready);
+            foreach (var p in new[] { creator, guest })
+            {
+                p.Clock.Apply(await p.Expect<StartStatusMessage>(MessageType.StartStatus), StartClock.NowMs);
+                Assert.Equal(1, p.Clock.Loaded);
+                Assert.True(p.Clock.Waiting);
+            }
+            double before = StartClock.NowMs;
+            await guest.Send(MessageType.SceneReady, ready);
+            double? shared = null;
+            foreach (var p in new[] { creator, guest })
+            {
+                var status = await p.Expect<StartStatusMessage>(MessageType.StartStatus);
+                p.Clock.Apply(status, StartClock.NowMs);
+                Assert.False(p.Clock.Waiting);
+                Assert.InRange(status.AudioZeroMs, before + 3000, StartClock.NowMs + 3000);
+                shared ??= status.AudioZeroMs;
+                Assert.Equal(shared, status.AudioZeroMs);
+            }
             var touches = new TouchFrame { Width = 1920, Height = 1080, Count = 1, TimeMs = 1234, Combo = 32 };
             touches.Points[0] = new TouchFrame.Point { Id = 88, X = 40000, Y = 22222 };
             await guest.Raw(MessageType.TouchFrame, touches.Encode());
@@ -160,6 +188,7 @@ public sealed class NodeIntegrationTests
 
     sealed class Client(TcpClient? tcp, ClientWebSocket? ws, CancellationToken ct) : IDisposable
     {
+        public StartClock Clock { get; } = new();
         readonly byte[] header = new byte[4];
         readonly byte[] buffer = new byte[FrameCodec.MaxFrameSize + 4];
 

@@ -43,6 +43,12 @@ namespace CnoawaProtocol
         SkillCast = 0x34,
         SkillEffect = 0x35,
         PlayerFinished = 0x36,
+        // 同步起播。旧版忽略提议，房间按原流程进场。
+        SyncOffer = 0x37,
+        ClockProbe = 0x38,
+        ClockReply = 0x39,
+        SceneReady = 0x3A,
+        StartStatus = 0x3B,
 
         // 结算
         Results = 0x40,
