@@ -60,11 +60,14 @@ public class ApiRegistration
                 port = _port,
                 name = _name,
                 message = _message,
-                maxRooms = 50,
+                maxRooms = _node.MaxRooms,
+                supportsWebSockets = _node.WebSocketPort != 0,
+                supportsMatches = true,
+                acceptingRooms = _node.AcceptingRooms,
                 registrationKey = _registrationKey
             };
 
-            var response = await _http.PostAsJsonAsync($"{_apiUrl}/api/nodes/register", request);
+            using var response = await _http.PostAsJsonAsync($"{_apiUrl}/api/nodes/register", request);
             if (!response.IsSuccessStatusCode)
             {
                 var error = await response.Content.ReadAsStringAsync();
@@ -91,9 +94,8 @@ public class ApiRegistration
         }
     }
 
-    CancellationTokenSource? _heartbeatDelayCts;
-    long _lastHeartbeatTime;
-    volatile bool _heartbeatPending;
+    // 状态改变时合并通知，避免在心跳间隔取消/创建任务的窗口错过更新。
+    readonly SemaphoreSlim _changed = new(1, 1);
 
     public async Task HeartbeatLoop(CancellationToken ct)
     {
@@ -101,43 +103,21 @@ public class ApiRegistration
         {
             while (!ct.IsCancellationRequested)
             {
-                if (!_heartbeatPending)
-                {
-                    _heartbeatDelayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    try
-                    {
-                        await Task.Delay(30_000, _heartbeatDelayCts.Token);
-                    }
-                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                    {
-                    }
-                    _heartbeatDelayCts = null;
-                }
-
-                _heartbeatPending = false;
-
-                if (ct.IsCancellationRequested) break;
-
-                var now = Environment.TickCount64;
-                var elapsed = now - _lastHeartbeatTime;
-                if (elapsed < 1000)
-                    await Task.Delay((int)(1000 - elapsed), ct);
-
-                _lastHeartbeatTime = Environment.TickCount64;
+                await _changed.WaitAsync(29000, ct);
                 await SendHeartbeatAsync();
+                await Task.Delay(1000, ct);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     public void TriggerHeartbeat()
     {
-        _heartbeatPending = true;
-        Console.WriteLine("[心跳] 触发即时更新");
-        _heartbeatDelayCts?.Cancel();
+        try { _changed.Release(); }
+        catch (SemaphoreFullException) { }
     }
 
-    public async Task SendHeartbeatAsync()
+    public async Task SendHeartbeatAsync(bool allowRegistration = true)
     {
         try
         {
@@ -147,16 +127,17 @@ public class ApiRegistration
                 activeRooms = _node.ActiveRoomCount,
                 activeConnections = _node.ActiveConnectionCount,
                 rooms,
+                acceptingRooms = _node.AcceptingRooms,
                 commitHash = _commitHash
             };
 
-            var msg = new HttpRequestMessage(HttpMethod.Post, $"{_apiUrl}/api/nodes/{_nodeId}/heartbeat")
+            using var msg = new HttpRequestMessage(HttpMethod.Post, $"{_apiUrl}/api/nodes/{_nodeId}/heartbeat")
             {
                 Content = JsonContent.Create(request)
             };
             msg.Headers.Add("X-Node-Token", _token);
 
-            var response = await _http.SendAsync(msg);
+            using var response = await _http.SendAsync(msg);
             if (response.IsSuccessStatusCode)
             {
                 var body = await response.Content.ReadFromJsonAsync<HeartbeatResponse>();
@@ -175,12 +156,15 @@ public class ApiRegistration
                 }
                 Console.WriteLine($"[心跳] 已发送 (房间:{rooms.Count}, 连接:{_node.ActiveConnectionCount})");
             }
-            else if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            else if (allowRegistration && response.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 Console.WriteLine("[心跳] 收到 404，尝试重新注册...");
                 var reRegistered = await RegisterAsync();
                 if (reRegistered)
-                    Console.WriteLine("[心跳] 重新注册成功");
+                {
+                    Console.WriteLine("[心跳] 重新注册成功，正在同步房间");
+                    await SendHeartbeatAsync(allowRegistration: false);
+                }
                 else
                     Console.WriteLine("[心跳] 重新注册失败");
             }
@@ -200,9 +184,9 @@ public class ApiRegistration
     {
         try
         {
-            var msg = new HttpRequestMessage(HttpMethod.Delete, $"{_apiUrl}/api/nodes/{_nodeId}");
+            using var msg = new HttpRequestMessage(HttpMethod.Delete, $"{_apiUrl}/api/nodes/{_nodeId}");
             msg.Headers.Add("X-Node-Token", _token);
-            await _http.SendAsync(msg);
+            using var response = await _http.SendAsync(msg);
             Console.WriteLine("[注册] 已注销");
         }
         catch { }

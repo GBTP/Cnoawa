@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Cnoawa;
 
 class Program
@@ -11,9 +13,9 @@ class Program
             Console.WriteLine("用法: cnoawa <port> <apiUrl> <publicAddress> [name] [message] [registrationKey]");
             Console.WriteLine();
             Console.WriteLine("参数:");
-            Console.WriteLine("  port              监听端口");
+            Console.WriteLine("  port              TCP 端口，0 表示只启用 WebSocket，需另设 CNOAWA_WS_PORT");
             Console.WriteLine("  apiUrl            主 API 地址 (如 https://api.anoawa.com)");
-            Console.WriteLine("  publicAddress     本节点公网地址 (IP 或域名)");
+            Console.WriteLine("  publicAddress     TCP 公网地址，只启用 WebSocket 时填写 -");
             Console.WriteLine("  name              节点名称 (可选)");
             Console.WriteLine("  message           节点寄语 (可选)");
             Console.WriteLine("  registrationKey   注册密钥 (可选，也可通过环境变量 NODE_REGISTRATION_KEY 设置)");
@@ -35,13 +37,26 @@ class Program
             Console.WriteLine("[Cnoawa] 警告: 未提供注册密钥，注册将失败");
         }
 
-        var node = new GameNode(port);
+        var node = new GameNode(port)
+        {
+            WebSocketPort = ushort.Parse(Environment.GetEnvironmentVariable("CNOAWA_WS_PORT") ?? "0"),
+            MaxRooms = int.Parse(Environment.GetEnvironmentVariable("CNOAWA_MAX_ROOMS") ?? "50"),
+            DrainFile = Environment.GetEnvironmentVariable("CNOAWA_DRAIN_FILE")
+        };
+        if (node.MaxRooms is < 1 or > 100) throw new ArgumentOutOfRangeException("CNOAWA_MAX_ROOMS");
         node.ApiUrl = apiUrl.TrimEnd('/');
 
         var registration = new ApiRegistration(apiUrl, publicAddress, port, name, message, registrationKey, node);
         node.OnRoomStateChanged = () => { registration.TriggerHeartbeat(); return Task.CompletedTask; };
 
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
+        // systemd / 容器会发送 SIGTERM，独立 TCP 循环和 Kestrel 必须一起停止。
+        using var signal = OperatingSystem.IsWindows() ? null :
+            PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                cts.Cancel();
+            });
         registration.OnForceUpdate = () =>
         {
             Console.WriteLine("[Cnoawa] 收到更新指令，正在关闭...");
@@ -59,14 +74,15 @@ class Program
 
         Console.WriteLine($"[Cnoawa] 正在向 {apiUrl} 注册...");
         var registered = false;
-        for (int attempt = 1; attempt <= 3; attempt++)
+        for (int attempt = 1; attempt <= 3 && !cts.IsCancellationRequested; attempt++)
         {
             registered = await registration.RegisterAsync();
             if (registered) break;
             if (attempt < 3)
             {
                 Console.WriteLine($"[Cnoawa] 注册失败，5秒后重试 ({attempt}/3)...");
-                await Task.Delay(5000);
+                try { await Task.Delay(5000, cts.Token); }
+                catch (OperationCanceledException) { break; }
             }
         }
 
@@ -75,10 +91,11 @@ class Program
             Console.WriteLine("[Cnoawa] 注册失败。没有 JWT 公钥无法验证玩家身份，节点无法运行。");
             Console.WriteLine("[Cnoawa] 请检查：1) 主 API 是否在线  2) 注册密钥是否正确  3) 本节点是否可从外网访问");
             cts.Cancel();
+            await nodeTask;
             return;
         }
 
-        Task? heartbeatTask = Task.Run(() => registration.HeartbeatLoop(cts.Token));
+        var heartbeatTask = registration.HeartbeatLoop(cts.Token);
 
         try
         {
@@ -86,9 +103,9 @@ class Program
         }
         finally
         {
+            cts.Cancel();
+            await heartbeatTask;
             await registration.UnregisterAsync();
-            if (heartbeatTask != null)
-                await heartbeatTask;
         }
     }
 }

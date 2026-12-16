@@ -13,10 +13,10 @@ namespace Cnoawa;
 public class HttpRandomLevelProvider : IRandomLevelProvider
 {
     readonly string _apiUrl;
-    readonly string _nodeToken;
+    readonly Func<string> _nodeToken;
     static readonly HttpClient s_http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
 
-    public HttpRandomLevelProvider(string apiUrl, string nodeToken)
+    public HttpRandomLevelProvider(string apiUrl, Func<string> nodeToken)
     {
         _apiUrl = apiUrl;
         _nodeToken = nodeToken;
@@ -26,9 +26,9 @@ public class HttpRandomLevelProvider : IRandomLevelProvider
     {
         try
         {
-            var request = new HttpRequestMessage(HttpMethod.Get, $"{_apiUrl}/api/nodes/random-levels?count={count}");
-            request.Headers.Add("X-Node-Token", _nodeToken);
-            var httpResponse = await s_http.SendAsync(request);
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{_apiUrl}/api/nodes/random-levels?count={count}");
+            request.Headers.Add("X-Node-Token", _nodeToken());
+            using var httpResponse = await s_http.SendAsync(request);
             if (!httpResponse.IsSuccessStatusCode)
                 return null;
 

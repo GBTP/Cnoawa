@@ -49,6 +49,20 @@ namespace CnoawaProtocol
         PlayAgain = 0x41,
         BackToLobby = 0x42,
 
+        // v2 扩展。旧消息的字段和编号保持原样。比赛房只接受明确选择参赛或观战的新版客户端。
+        RoomNotice = 0x43,
+        DownloadFailed = 0x44,
+        CreateMatch = 0x50,     // CreateRoomMessage
+        JoinMatch = 0x51,       // JoinRoomMessage
+        WatchRoom = 0x52,       // JoinRoomMessage
+        WatchState = 0x53,
+        TouchFrame = 0x54,      // 当前帧的完整触点快照，非增量
+        WatchResults = 0x55,    // ResultsMessage
+        GameplayLoaded = 0x56,
+        WatchAuth = 0x57,       // AuthMessage，仅可观战，不替换同一账号的参赛连接
+
+        WatchPresence = 0x58,   // 1 byte，比赛房当前观众数，仅发送给参赛者
+
         // 心跳
         Ping = 0xF0,
         Pong = 0xF1,

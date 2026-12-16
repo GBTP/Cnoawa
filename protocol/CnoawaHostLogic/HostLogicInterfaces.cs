@@ -32,7 +32,7 @@ namespace Cnoawa.Host
             => MemoryPackSerializer.Serialize(message);
 
         public T Deserialize<T>(byte[] payload) where T : class
-            => MemoryPackSerializer.Deserialize<T>(payload);
+            => MemoryPackSerializer.Deserialize<T>(payload)!;
     }
     /// <summary>
     /// 客户端侧传输通道：非房主用。一条到「权威方」的连接——

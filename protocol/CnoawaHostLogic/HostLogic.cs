@@ -12,7 +12,7 @@
 //   - Broadcast/BroadcastExcept → _transport.SendToAll/SendToAllExcept
 //   - conn.SendMessage/SendRaw/SendError/CloseAfterSend → IHostPlayer 对应方法
 //   - Random.Shared → ThreadSafeRandom.Next
-//   - Environment.TickCount64 → Environment.TickCount（int，用 long 比较，49 天溢出对房间无影响）
+//   - 超时统一使用单调时钟，支持 Unity 和独立节点。
 //   - HttpClient 随机选曲 → IRandomLevelProvider
 //   - _players.IsEmpty → _players.Count == 0
 //   - 服务端 RoomInfo → HostRoomInfo（避免与 TapTap RoomInfo 同名）
@@ -26,7 +26,7 @@ using MemoryPack;
 
 namespace Cnoawa.Host
 {
-    public class HostLogic : IDisposable
+    public partial class HostLogic : IDisposable
     {
         /// <summary>允许的房间人数。社区线 + LAN 线统一。TapTap 线在 TapTapBackend 自己校验。</summary>
         public static readonly int[] AllowedRoomSizes = { 2, 4, 8, 16 };
@@ -68,18 +68,23 @@ namespace Cnoawa.Host
         public RoomType RoomType { get; private set; } = RoomType.Competitive;
         public int? SelectedLevelId { get; private set; }
         public string? SelectedLevelName { get; private set; }
-        public bool IsEmpty => _players.Count == 0;
-        public int PlayerCount => _players.Count;
+        public bool IsEmpty { get { lock (_stateLock) return _players.Count == 0; } }
+        public int PlayerCount { get { lock (_stateLock) return _players.Count; } }
         /// <summary>IHostTransport 实现用它遍历成员做广播。只读视图，外部不得修改。</summary>
-        public IReadOnlyCollection<IHostPlayer> Players => _players.Values;
+        public IReadOnlyCollection<IHostPlayer> Players { get { lock (_stateLock) return _players.Values.ToArray(); } }
+        public bool HasMember(IHostPlayer player)
+        {
+            lock (_stateLock) return _players.ContainsKey(player.TransportId) || _watchers.ContainsKey(player.TransportId);
+        }
         public Action? OnStateChanged { get; set; }
         public Action<int>? OnRoomEmpty { get; set; }
 
         public HostLogic(int roomId, string roomName, int maxPlayers, bool isPrivate,
-            IHostPlayer creator, ISerializer serializer, IHostTransport transport, IRandomLevelProvider randomLevelProvider)
+            IHostPlayer creator, ISerializer serializer, IHostTransport transport, IRandomLevelProvider randomLevelProvider, bool isMatch = false)
         {
             if (!IsAllowedRoomSize(maxPlayers))
                 throw new System.ArgumentException($"房间人数 {maxPlayers} 不在允许的集合 {{2,4,8,16}} 内", nameof(maxPlayers));
+            IsMatch = isMatch;
             RoomId = roomId;
             RoomName = roomName;
             MaxPlayers = maxPlayers;
@@ -94,9 +99,10 @@ namespace Cnoawa.Host
         {
             lock (_stateLock)
             {
+                if (_disposed || State != RoomState.Lobby || _players.Count >= MaxPlayers || HasMember(player)) return;
                 AddPlayerInternal(player);
                 BroadcastSnapshot();
-                OnStateChanged?.Invoke();
+                NotifyRoomChanged();
             }
         }
 
@@ -110,7 +116,13 @@ namespace Cnoawa.Host
 
         void RemovePlayerInternal(IHostPlayer player)
         {
+            if (_watchers.Remove(player.TransportId))
+            {
+                AnnounceWatchers();
+                return;
+            }
             if (!_players.Remove(player.TransportId)) return;
+            _touchRates.Remove(player.PlayerId);
 
             _readyState.Remove(player.PlayerId);
 
@@ -130,7 +142,8 @@ namespace Cnoawa.Host
 
             if (State == RoomState.Playing)
             {
-                _finishedPlayers.Add(player.PlayerId);
+                _finishedPlayers.Remove(player.PlayerId);
+                _lastComboTime.Remove(player.PlayerId);
                 CheckAllFinished();
             }
             else if (State == RoomState.ChartSelect)
@@ -144,13 +157,11 @@ namespace Cnoawa.Host
                 _downloadProgress.Remove(player.PlayerId);
                 _readyForPlay.Remove(player.PlayerId);
                 CheckAllDownloaded();
-                if (_readyPhaseCts != null && !_readyPhaseCts.IsCancellationRequested
-                    && _players.Values.All(p => _readyForPlay.Contains(p.PlayerId)))
-                    _readyPhaseCts.Cancel();
+
             }
 
             BroadcastSnapshot();
-            OnStateChanged?.Invoke();
+            NotifyRoomChanged();
         }
 
         /// <summary>房主转移给新玩家时触发。服务端打日志；TapTap/LAN 线由子类或外部覆盖。</summary>
@@ -166,6 +177,7 @@ namespace Cnoawa.Host
                     return;
                 }
 
+                if (HasMember(player)) return;
                 if (State != RoomState.Lobby)
                 {
                     SendToPlayer(player, MessageType.JoinRoomResult, new JoinRoomResultMessage { Success = false, Reason = "房间已在游戏中" });
@@ -189,7 +201,7 @@ namespace Cnoawa.Host
                 });
 
                 BroadcastSnapshot();
-                OnStateChanged?.Invoke();
+                NotifyRoomChanged();
             }
         }
 
@@ -200,12 +212,17 @@ namespace Cnoawa.Host
             while (usedIds.Contains(id) && id < 255) id++;
             player.PlayerId = id;
             _players[player.TransportId] = player;
+            if (_watchers.Count > 0)
+                player.SendRaw((byte)MessageType.WatchPresence, new[] { (byte)_watchers.Count });
         }
 
         public void HandleMessage(IHostPlayer sender, MessageType type, byte[] payload)
         {
             lock (_stateLock)
             {
+                // 观众和已离开的连接不能推动状态机。LAN 自己的消息也映射到最初加入的玩家。
+                if (_disposed || !_players.TryGetValue(sender.TransportId, out var member)) return;
+                sender = member;
                 switch (type)
                 {
                     case MessageType.LeaveRoom:
@@ -220,7 +237,7 @@ namespace Cnoawa.Host
                         break;
 
                     case MessageType.EnterChartSelect:
-                        if (IsCreator(sender))
+                        if (State == RoomState.Lobby && IsCreator(sender))
                             SetState(RoomState.ChartSelect);
                         break;
 
@@ -234,6 +251,19 @@ namespace Cnoawa.Host
 
                     case MessageType.DownloadComplete:
                         HandleDownloadComplete(sender);
+                        break;
+
+                    case MessageType.DownloadFailed:
+                        if (State == RoomState.Downloading) AbortRound(RoomNotice.DownloadFailed, sender.PlayerId);
+                        break;
+
+                    case MessageType.GameplayLoaded:
+                        if (State == RoomState.Playing && !_lastComboTime.ContainsKey(sender.PlayerId))
+                            _lastComboTime[sender.PlayerId] = NowMs;
+                        break;
+
+                    case MessageType.TouchFrame:
+                        ForwardTouches(sender, payload);
                         break;
 
                     case MessageType.ComboUpdate:
@@ -273,7 +303,7 @@ namespace Cnoawa.Host
 
             if (State == RoomState.Downloading)
             {
-                HandleReadyForPlay(sender);
+                if (msg.IsReady) HandleReadyForPlay(sender);
                 return;
             }
 
@@ -286,7 +316,7 @@ namespace Cnoawa.Host
 
         void HandleRoomConfig(IHostPlayer sender, byte[] payload)
         {
-            if (!IsCreator(sender)) return;
+            if (!IsCreator(sender) || State != RoomState.Lobby || IsMatch) return;
             var msg = _serializer.Deserialize<RoomConfigMessage>(payload);
             if (msg == null) return;
             RoomType = (RoomType)msg.RoomType;
@@ -296,7 +326,7 @@ namespace Cnoawa.Host
 
         void HandleVote(IHostPlayer sender, byte[] payload)
         {
-            if (State != RoomState.ChartSelect) return;
+            if (State != RoomState.ChartSelect || _selectingRandom) return;
             var msg = _serializer.Deserialize<ChartVoteMessage>(payload);
             if (msg == null) return;
 
@@ -315,13 +345,15 @@ namespace Cnoawa.Host
 
         void FinalizeVote()
         {
-            if (State != RoomState.ChartSelect) return;
+            if (State != RoomState.ChartSelect || _selectingRandom) return;
 
             var pool = _votes.Values.Where(v => v.LevelId >= 0).ToList();
 
             if (pool.Count == 0)
             {
-                _ = FinalizeVoteRandomAsync();
+                _selectingRandom = true;
+                CancelTimer(ref _voteTimeoutCts);
+                _ = FinalizeVoteRandomAsync(_round);
                 return;
             }
 
@@ -341,43 +373,33 @@ namespace Cnoawa.Host
             SetState(RoomState.Downloading);
         }
 
-        async Task FinalizeVoteRandomAsync()
+        bool _selectingRandom;
+
+        async Task FinalizeVoteRandomAsync(int round)
         {
-            try
+            RandomLevelItem[]? items = null;
+            try { items = await _randomLevelProvider.GetRandomLevelsAsync(5); }
+            catch (Exception ex) { OnLog($"[HostLogic] 随机选曲失败: {ex.Message}"); }
+
+            lock (_stateLock)
             {
-                var items = await _randomLevelProvider.GetRandomLevelsAsync(5);
+                if (_disposed || State != RoomState.ChartSelect || _round != round || !_selectingRandom) return;
+                _selectingRandom = false;
                 if (items == null || items.Length == 0)
                 {
-                    lock (_stateLock)
-                        BroadcastError("没有可用的在线谱面");
+                    AbortRound(RoomNotice.RandomUnavailable);
                     return;
                 }
 
                 var pick = items[ThreadSafeRandom.Next(items.Length)];
-                var candidates = items.Select(i => i.LevelName).ToArray();
-
-                lock (_stateLock)
+                SelectedLevelId = pick.Id;
+                SelectedLevelName = pick.LevelName;
+                Broadcast(MessageType.ChartResult, new ChartResultMessage
                 {
-                    if (State != RoomState.ChartSelect) return;
-
-                    SelectedLevelId = pick.Id;
-                    SelectedLevelName = pick.LevelName;
-
-                    Broadcast(MessageType.ChartResult, new ChartResultMessage
-                    {
-                        LevelId = pick.Id,
-                        LevelName = pick.LevelName,
-                        Candidates = candidates
-                    });
-
-                    SetState(RoomState.Downloading);
-                }
-            }
-            catch (Exception ex)
-            {
-                OnLog($"[HostLogic] 随机选曲失败: {ex.Message}");
-                lock (_stateLock)
-                    BroadcastError("随机选曲失败，请重试");
+                    LevelId = pick.Id, LevelName = pick.LevelName,
+                    Candidates = items.Select(i => i.LevelName).ToArray()
+                });
+                SetState(RoomState.Downloading);
             }
         }
 
@@ -386,141 +408,116 @@ namespace Cnoawa.Host
 
         void HandleDownloadProgress(IHostPlayer sender, byte[] payload)
         {
+            if (State != RoomState.Downloading || _readyPhaseCts != null) return;
             var msg = _serializer.Deserialize<DownloadProgressMessage>(payload);
-            if (msg == null) return;
-            _downloadProgress[sender.PlayerId] = Math.Clamp(msg.Progress, 0f, 1f);
+            if (msg == null || float.IsNaN(msg.Progress)) return;
+            // 完成必须由 DownloadComplete 确认，迟到的进度包不能撤销完成状态。
+            if (_downloadProgress.TryGetValue(sender.PlayerId, out var prev) && prev >= 1f) return;
+            _downloadProgress[sender.PlayerId] = Math.Clamp(msg.Progress, 0f, 0.99f);
             BroadcastDownloadStatus();
         }
 
         void HandleDownloadComplete(IHostPlayer sender)
         {
+            if (State != RoomState.Downloading) return;
             _downloadProgress[sender.PlayerId] = 1f;
             BroadcastDownloadStatus();
             CheckAllDownloaded();
         }
 
-        void CheckAllDownloaded()
-        {
-            if (_readyPhaseCts != null && !_readyPhaseCts.IsCancellationRequested)
-                return;
-            if (_players.Values.All(p => _downloadProgress.TryGetValue(p.PlayerId, out var prog) && prog >= 1f))
-                _ = StartReadyPhase();
-        }
-
+        const int DownloadDeadlineMs = 180000;
+        const int LoadingDeadlineMs = 90000;
+        const int ScoreDeadlineMs = 30000;
+        static long NowMs => (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
+            (1000.0 / System.Diagnostics.Stopwatch.Frequency));
+        long _phaseStart;
         CancellationTokenSource? _readyPhaseCts;
-        CancellationTokenSource? _playingTimeoutCts;
+        CancellationTokenSource? _deadlineCts;
         readonly HashSet<byte> _readyForPlay = new HashSet<byte>();
 
-        async Task StartReadyPhase()
+        void CheckAllDownloaded()
         {
-            lock (_stateLock)
+            if (State != RoomState.Downloading || _players.Count == 0 ||
+                !_players.Values.All(p => _downloadProgress.TryGetValue(p.PlayerId, out var prog) && prog >= 1f)) return;
+            CancelTimer(ref _deadlineCts);
+            if (_players.Values.All(p => _readyForPlay.Contains(p.PlayerId)))
             {
-                _readyPhaseCts?.Dispose();
-                _readyPhaseCts = new CancellationTokenSource();
-                BroadcastSnapshot();
-
-                if (_players.Values.All(p => _readyForPlay.Contains(p.PlayerId)))
-                {
-                    _readyPhaseCts.Cancel();
-                    _readyPhaseCts = null;
-                }
-            }
-
-            if (_readyPhaseCts == null || _readyPhaseCts.IsCancellationRequested)
-            {
-                lock (_stateLock)
-                {
-                    if (_disposed || _players.Count == 0) return;
-                    StartGame();
-                }
-                _playingTimeoutCts?.Dispose();
-                _playingTimeoutCts = new CancellationTokenSource();
-                _ = ComboHeartbeatCheck(_playingTimeoutCts.Token);
+                StartGame();
                 return;
             }
+            if (_readyPhaseCts != null) return;
+            BroadcastSnapshot();
+            _readyPhaseCts = new CancellationTokenSource();
+            _ = ReadyCountdown(_readyPhaseCts.Token);
+        }
 
+        async Task ReadyCountdown(CancellationToken ct)
+        {
             try
             {
                 for (int i = 30; i >= 1; i--)
                 {
-                    Broadcast(MessageType.Countdown, new CountdownMessage { Seconds = i });
-                    await Task.Delay(1000, _readyPhaseCts.Token);
+                    lock (_stateLock)
+                    {
+                        if (_disposed || ct.IsCancellationRequested || State != RoomState.Downloading) return;
+                        Broadcast(MessageType.Countdown, new CountdownMessage { Seconds = i });
+                    }
+                    await Task.Delay(1000, ct);
                 }
+                lock (_stateLock)
+                    if (!_disposed && !ct.IsCancellationRequested && State == RoomState.Downloading) StartGame();
             }
-            catch (TaskCanceledException)
-            {
-            }
-
-            lock (_stateLock)
-            {
-                _readyPhaseCts = null;
-
-                if (_disposed || _players.Count == 0) return;
-
-                StartGame();
-            }
-
-            if (_disposed || _players.Count == 0) return;
-
-            _playingTimeoutCts?.Dispose();
-            _playingTimeoutCts = new CancellationTokenSource();
-            _ = ComboHeartbeatCheck(_playingTimeoutCts.Token);
+            catch (OperationCanceledException) { }
         }
 
         void StartGame()
         {
-            SetState(RoomState.Playing);
+            if (_disposed || State != RoomState.Downloading || _players.Count == 0) return;
             _finishedPlayers.Clear();
             _lastComboTime.Clear();
             _lastReportedScore.Clear();
             _lastReportedMaxCombo.Clear();
-            var now = (long)Environment.TickCount;
-            foreach (var p in _players.Values)
-                _lastComboTime[p.PlayerId] = now;
+            SetState(RoomState.Playing);
             Broadcast(MessageType.GameStart, new StateChangeMessage { State = (byte)RoomState.Playing });
         }
 
-        async Task ComboHeartbeatCheck(CancellationToken ct)
+        async Task WatchDeadline(CancellationToken ct)
         {
-            const long timeoutMs = 15000;
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await Task.Delay(5000, ct);
-
+                    await Task.Delay(1000, ct);
                     lock (_stateLock)
-                    {
-                        if (State != RoomState.Playing) break;
-
-                        var now = (long)Environment.TickCount;
-                        var timedOut = false;
-                        foreach (var p in _players.Values)
-                        {
-                            if (_finishedPlayers.Contains(p.PlayerId)) continue;
-                            if (!_lastComboTime.TryGetValue(p.PlayerId, out var last)) continue;
-                            if (now - last > timeoutMs)
-                            {
-                                _finishedPlayers.Add(p.PlayerId);
-                                p.SendError(0, "超时未响应，已被标记为完成");
-                                timedOut = true;
-                            }
-                        }
-                        if (timedOut) CheckAllFinished();
-                    }
+                        if (!_disposed && !ct.IsCancellationRequested) CheckDeadline(NowMs);
                 }
             }
-            catch (TaskCanceledException) { }
+            catch (OperationCanceledException) { }
+        }
+
+        // 慢设备在 GameplayLoaded 或首个成绩之前使用加载宽限，旧客户端靠首个成绩自动切换。
+        internal void CheckDeadline(long now)
+        {
+            if (State == RoomState.Downloading && _readyPhaseCts == null && now - _phaseStart >= DownloadDeadlineMs)
+                AbortRound(RoomNotice.DownloadTimeout);
+            if (State != RoomState.Playing) return;
+            foreach (var p in _players.Values)
+            {
+                if (_finishedPlayers.Contains(p.PlayerId)) continue;
+                bool loaded = _lastComboTime.TryGetValue(p.PlayerId, out var last);
+                if (loaded ? now - last < ScoreDeadlineMs : now - _phaseStart < LoadingDeadlineMs) continue;
+                _finishedPlayers.Add(p.PlayerId);
+                Broadcast(MessageType.RoomNotice, new RoomNoticeMessage { Reason = RoomNotice.PlayerTimedOut, PlayerId = p.PlayerId });
+            }
+            CheckAllFinished();
         }
 
         void HandleReadyForPlay(IHostPlayer sender)
         {
-            if (State != RoomState.Downloading) return;
+            if (!_downloadProgress.TryGetValue(sender.PlayerId, out var progress) || progress < 1f) return;
             _readyForPlay.Add(sender.PlayerId);
             BroadcastSnapshot();
-
-            if (_players.Values.All(p => _readyForPlay.Contains(p.PlayerId)))
-                _readyPhaseCts?.Cancel();
+            CheckAllDownloaded();
         }
 
         void HandleComboUpdate(IHostPlayer sender, byte[] payload)
@@ -539,7 +536,7 @@ namespace Cnoawa.Host
             _lastReportedScore[sender.PlayerId] = msg.Score;
             _lastReportedMaxCombo[sender.PlayerId] = msg.MaxCombo;
 
-            _lastComboTime[sender.PlayerId] = (long)Environment.TickCount;
+            _lastComboTime[sender.PlayerId] = NowMs;
 
             BroadcastExcept(sender.TransportId, MessageType.PlayerSync, new PlayerSyncMessage
             {
@@ -553,10 +550,8 @@ namespace Cnoawa.Host
         void HandlePlayerFinished(IHostPlayer sender, byte[] payload)
         {
             if (State != RoomState.Playing) return;
-            if (!_finishedPlayers.Add(sender.PlayerId)) return;
-
             var msg = _serializer.Deserialize<PlayerFinishedMessage>(payload);
-            if (msg == null) return;
+            if (msg == null || !_finishedPlayers.Add(sender.PlayerId)) return;
 
             msg.PlayerId = sender.PlayerId;
             _finishedData[sender.PlayerId] = msg;
@@ -566,10 +561,9 @@ namespace Cnoawa.Host
 
         void CheckAllFinished()
         {
-            if (_finishedPlayers.Count < _players.Count) return;
+            if (State != RoomState.Playing || _players.Count == 0 ||
+                _players.Values.Any(p => !_finishedPlayers.Contains(p.PlayerId))) return;
 
-            _playingTimeoutCts?.Cancel();
-            _playingTimeoutCts = null;
             _lastComboTime.Clear();
 
             var rankings = _players.Values
@@ -594,7 +588,9 @@ namespace Cnoawa.Host
             for (int i = 0; i < rankings.Length; i++)
                 rankings[i].Rank = i + 1;
 
-            Broadcast(MessageType.Results, new ResultsMessage { Rankings = rankings });
+            var results = new ResultsMessage { Rankings = rankings };
+            Broadcast(MessageType.Results, results);
+            SendWatchers(MessageType.WatchResults, results);
             SetState(RoomState.Lobby);
         }
 
@@ -632,7 +628,7 @@ namespace Cnoawa.Host
             if (msg == null) return;
 
             var target = _players.Values.FirstOrDefault(p => p.PlayerId == msg.PlayerId);
-            if (target == null) return;
+            if (target == null || IsCreator(target)) return;
 
             SendToPlayer(target, MessageType.Kick, msg);
             target.Kick();
@@ -643,11 +639,19 @@ namespace Cnoawa.Host
 
         void SetState(RoomState state)
         {
+            CancelTimer(ref _voteTimeoutCts);
+            CancelTimer(ref _readyPhaseCts);
+            CancelTimer(ref _deadlineCts);
+            _selectingRandom = false;
+            _phaseStart = NowMs;
             State = state;
             Broadcast(MessageType.StateChange, new StateChangeMessage { State = (byte)state });
 
-            _voteTimeoutCts?.Cancel();
-            _voteTimeoutCts = null;
+            if (state == RoomState.Downloading || state == RoomState.Playing)
+            {
+                _deadlineCts = new CancellationTokenSource();
+                _ = WatchDeadline(_deadlineCts.Token);
+            }
 
             if (state == RoomState.Lobby)
             {
@@ -667,13 +671,14 @@ namespace Cnoawa.Host
                 _votes.Clear();
                 _downloadProgress.Clear();
                 _readyState.Clear();
-                _voteTimeoutCts?.Dispose();
+                _touchRates.Clear();
+                _round++;
                 _voteTimeoutCts = new CancellationTokenSource();
                 _ = VoteCountdown(_voteTimeoutCts.Token);
             }
 
             BroadcastSnapshot();
-            OnStateChanged?.Invoke();
+            NotifyRoomChanged();
         }
 
         async Task VoteCountdown(CancellationToken ct)
@@ -682,7 +687,11 @@ namespace Cnoawa.Host
             {
                 for (int i = 30; i >= 1; i--)
                 {
-                    Broadcast(MessageType.Countdown, new CountdownMessage { Seconds = i });
+                    lock (_stateLock)
+                    {
+                        if (_disposed || ct.IsCancellationRequested || State != RoomState.ChartSelect) return;
+                        Broadcast(MessageType.Countdown, new CountdownMessage { Seconds = i });
+                    }
                     await Task.Delay(1000, ct);
                 }
             }
@@ -690,7 +699,7 @@ namespace Cnoawa.Host
 
             lock (_stateLock)
             {
-                if (State != RoomState.ChartSelect) return;
+                if (_disposed || ct.IsCancellationRequested || State != RoomState.ChartSelect) return;
 
                 foreach (var p in _players.Values)
                 {
@@ -774,12 +783,27 @@ namespace Cnoawa.Host
             player.SendRaw((byte)type, payload);
         }
 
-        void BroadcastError(string message)
+        void AbortRound(RoomNotice reason, byte playerId = 0)
         {
-            Broadcast(MessageType.Error, new ErrorMessage { Message = message });
+            Broadcast(MessageType.RoomNotice, new RoomNoticeMessage { Reason = reason, PlayerId = playerId });
+            SetState(RoomState.Lobby);
         }
 
-        public HostRoomInfo GetInfo() => new HostRoomInfo
+        static void CancelTimer(ref CancellationTokenSource? timer)
+        {
+            var current = timer;
+            timer = null;
+            if (current == null) return;
+            current.Cancel();
+            current.Dispose();
+        }
+
+        public HostRoomInfo GetInfo()
+        {
+            lock (_stateLock) return SnapshotInfo();
+        }
+
+        HostRoomInfo SnapshotInfo() => new HostRoomInfo
         {
             RoomId = RoomId,
             RoomName = RoomName,
@@ -794,14 +818,16 @@ namespace Cnoawa.Host
 
         public void Dispose()
         {
-            _disposed = true;
-            _readyPhaseCts?.Cancel();
-            _playingTimeoutCts?.Cancel();
-            _voteTimeoutCts?.Cancel();
-            // 不在这里关连接——HostLogic 不知道"怎么关"（那是 IHostPlayer.Kick 的职责），
-            // 而且房间解散是强制关（Close），不是踢人（CloseAfterSend）。
-            // 各 transport/薄壳的 Dispose 自己遍历成员关连接。
-            _players.Clear();
+            lock (_stateLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                CancelTimer(ref _deadlineCts);
+                CancelTimer(ref _readyPhaseCts);
+                CancelTimer(ref _voteTimeoutCts);
+                _players.Clear();
+                _watchers.Clear();
+            }
         }
     }
 }

@@ -1,7 +1,6 @@
 #!/bin/bash
 
 echo "[run.sh] Cnoawa 自动更新运行脚本"
-echo "[run.sh] 参数: $@"
 echo ""
 
 while true; do

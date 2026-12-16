@@ -1,0 +1,231 @@
+using Cnoawa.Host;
+using CnoawaProtocol;
+using MemoryPack;
+using Xunit;
+
+namespace Cnoawa.Tests;
+
+public class RoomTests
+{
+    [Theory]
+    [InlineData(2, 0)]
+    [InlineData(2, 1)]
+    [InlineData(4, 0)]
+    [InlineData(4, 2)]
+    public void LeavingDuringPlayDoesNotFinishRemainingPlayers(int players, int leaving)
+    {
+        using var r = new Room(players);
+        r.Play();
+        var last = r.Peers.Last(p => p != r.Peers[leaving]);
+        r.Send(last, MessageType.ComboUpdate, new ComboUpdateMessage {Score = 2000});
+        r.Host.RemovePlayer(r.Peers[leaving]);
+        foreach (var p in r.Peers.Where(p => p != last && p != r.Peers[leaving]))
+            r.Finish(p);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        r.Finish(last);
+        var results = last.Single<ResultsMessage>(MessageType.Results);
+        Assert.Equal(players - 1, results.Rankings!.Length);
+        Assert.All(results.Rankings!, p => Assert.Equal(15000, p.Score));
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+    }
+
+    [Fact]
+    public void FinishedLeaverIsNotCountedTwice()
+    {
+        using var r = new Room();
+        r.Play();
+        r.Finish(r.Peers[0]);
+        r.Host.RemovePlayer(r.Peers[0]);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        r.Finish(r.Peers[1]);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+    }
+
+    [Fact]
+    public void RandomFailureReturnsEveryoneToLobbyWithoutDisconnect()
+    {
+        using var r = new Room();
+        r.Vote(-1);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+        foreach (var p in r.Peers)
+        {
+            Assert.Equal(RoomNotice.RandomUnavailable, p.Single<RoomNoticeMessage>(MessageType.RoomNotice).Reason);
+            Assert.DoesNotContain(p.Messages, msg => msg.Type == MessageType.Error);
+        }
+        r.Play();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StuckOrFailedDownloadDoesNotStartAnOrphanCountdown(bool timeout)
+    {
+        using var r = new Room();
+        r.Vote(1);
+        r.Send(r.Peers[0], MessageType.DownloadComplete);
+        Assert.Equal(RoomState.Downloading, r.Host.State);
+        if (timeout) r.Host.CheckDeadline(long.MaxValue);
+        else r.Send(r.Peers[1], MessageType.DownloadFailed);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+        r.Send(r.Peers[1], MessageType.DownloadComplete);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+        var notice = r.Peers[0].Single<RoomNoticeMessage>(MessageType.RoomNotice);
+        Assert.Equal(timeout ? RoomNotice.DownloadTimeout : RoomNotice.DownloadFailed, notice.Reason);
+        r.Play();
+    }
+
+    [Fact]
+    public void LoadingDeadlineIsSeparateFromScoreDeadline()
+    {
+        using var r = new Room();
+        r.Play();
+        r.Send(r.Peers[0], MessageType.GameplayLoaded);
+        long now = (long)System.Diagnostics.Stopwatch.GetElapsedTime(0).TotalMilliseconds;
+        r.Host.CheckDeadline(now + 22000);
+        Assert.All(r.Peers, p => Assert.DoesNotContain(p.Messages, msg => msg.Type == MessageType.RoomNotice));
+        r.Host.CheckDeadline(now + 35000);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        Assert.Equal(r.Peers[0].PlayerId, r.Peers[1].Single<RoomNoticeMessage>(MessageType.RoomNotice).PlayerId);
+        r.Finish(r.Peers[1]);
+        Assert.Equal(15000, r.Peers[1].Single<ResultsMessage>(MessageType.Results).Rankings![0].Score);
+    }
+
+    [Fact]
+    public void WatcherCannotPlayAndOnlyReceivesInRoundFrames()
+    {
+        using var plain = new Room();
+        using var r = new Room(match:true);
+        var spectator = new Peer(99);
+        Assert.False(plain.Host.TryWatch(spectator));
+        Assert.True(r.Host.TryWatch(spectator));
+        Assert.False(r.Host.TryWatch(spectator));
+        Assert.False(r.Host.TryWatch(r.Peers[0]));
+        Assert.Equal(2, r.Host.PlayerCount);
+        r.Send(spectator, MessageType.EnterChartSelect);
+        Assert.Equal(RoomState.Lobby, r.Host.State);
+        var frame = new TouchFrame { PlayerId = 99, Count = 1, TimeMs = 300, Width = 2000, Height = 1000 };
+        frame.Points[0] = new TouchFrame.Point { Id = 1234, X = 123, Y = 65535 };
+        r.Host.HandleMessage(r.Peers[0], MessageType.TouchFrame, frame.Encode());
+        r.Play();
+        r.Finish(spectator);
+        r.Host.HandleMessage(spectator, MessageType.TouchFrame, frame.Encode());
+        r.Host.HandleMessage(r.Peers[1], MessageType.TouchFrame, frame.Encode());
+        var received = Assert.Single(spectator.Messages, m => m.Type == MessageType.TouchFrame);
+        Assert.True(TouchFrame.TryDecode(received.Payload, out var decoded));
+        Assert.Equal(1, decoded!.Round);
+        Assert.Equal(r.Peers[1].PlayerId, decoded.PlayerId);
+        Assert.Equal(frame.Points[0], decoded.Points[0]);
+        Assert.All(r.Peers, p => Assert.DoesNotContain(p.Messages, m => m.Type == MessageType.TouchFrame));
+        r.Finish(r.Peers[0]);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        r.Finish(r.Peers[1]);
+        Assert.Equal(2, spectator.Single<ResultsMessage>(MessageType.WatchResults).Rankings!.Length);
+        r.Host.RemovePlayer(spectator);
+        Assert.False(r.Host.HasMember(spectator));
+    }
+
+    [Fact]
+    public void MidSongWatchUsesCurrentRosterAndCanLeaveWithoutChangingTheRoom()
+    {
+        using var r = new Room(match:true);
+        r.Play();
+        var observer = new Peer(91);
+        Assert.True(r.Host.TryWatch(observer));
+        var snap = observer.Single<WatchStateMessage>(MessageType.WatchState);
+        Assert.Equal(RoomState.Playing, snap.State);
+        Assert.Equal(2, snap.Players.Length);
+        Assert.Equal(1, snap.LevelId);
+        r.Host.RemovePlayer(observer);
+        Assert.Equal(2, r.Host.PlayerCount);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        r.Finish(r.Peers[0]);
+        r.Finish(r.Peers[1]);
+        Assert.Single(observer.Messages);
+    }
+
+    [Fact]
+    public void PresenceStartsAndStopsCaptureWithoutChangingPlayerCapacity()
+    {
+        using var r = new Room(match: true);
+        var viewers = Enumerable.Range(11, HostLogic.MaxSpectators).Select(id => new Peer(id)).ToList();
+        foreach (var viewer in viewers) Assert.True(r.Host.TryWatch(viewer));
+        Assert.False(r.Host.TryWatch(new Peer(999)));
+        r.Play();
+        foreach (var viewer in viewers) r.Host.RemovePlayer(viewer);
+        Assert.Equal(RoomState.Playing, r.Host.State);
+        Assert.Equal(2, r.Host.PlayerCount);
+        foreach (var p in r.Peers)
+        {
+            var counts = p.Messages.Where(m => m.Type == MessageType.WatchPresence)
+                .Select(m => (int)Assert.Single(m.Payload));
+            Assert.Equal(Enumerable.Range(1, 8).Concat(Enumerable.Range(0, 8).Reverse()), counts);
+        }
+    }
+
+    [Fact]
+    public void ProgressAndReadinessDoNotSubstituteForDownloadConfirmation()
+    {
+        using var r = new Room();
+        r.Vote(1);
+        foreach (var player in r.Peers)
+        {
+            player.Messages.Clear(); // 只检查下载阶段，投票也会发 Countdown
+            r.Send(player, MessageType.DownloadProgress, new DownloadProgressMessage { Progress = 1f });
+            r.Send(player, MessageType.Ready, new ReadyMessage { IsReady = true });
+            Assert.DoesNotContain(player.Messages, m => m.Type == MessageType.Countdown);
+        }
+        foreach (var player in r.Peers) r.Send(player, MessageType.DownloadComplete);
+        Assert.Equal(RoomState.Downloading, r.Host.State);
+        foreach (var player in r.Peers) r.Send(player, MessageType.Ready, new ReadyMessage { IsReady = false });
+        Assert.Equal(RoomState.Downloading, r.Host.State);
+        foreach (var player in r.Peers) r.Send(player, MessageType.Ready, new ReadyMessage { IsReady = true });
+        Assert.Equal(RoomState.Playing, r.Host.State);
+    }
+
+    sealed class Room : IDisposable, IRandomLevelProvider
+    {
+        public HostLogic Host { get; }
+        public Peer[] Peers { get; }
+        public Room(int players = 2, bool match = false)
+        {
+            Peers = Enumerable.Range(1, players).Select(i => new Peer(i)).ToArray();
+            var transport = new TcpHostTransport();
+            Host = new HostLogic(123, "test", players, false, Peers[0], new MemoryPackSerializerWrapper(),
+                transport, this, match);
+            transport.Host = Host;
+            Host.AddPlayer(Peers[0]);
+            foreach (var p in Peers.Skip(1)) Host.HandleJoin(p);
+        }
+        public Task<RandomLevelItem[]?> GetRandomLevelsAsync(int count) => Task.FromResult<RandomLevelItem[]?>(null);
+        public void Send(Peer p, MessageType type) => Host.HandleMessage(p, type, []);
+        public void Send<T>(Peer p, MessageType type, T data) => Host.HandleMessage(p, type, MemoryPackSerializer.Serialize(data));
+        public void Vote(int id)
+        {
+            Send(Peers[0], MessageType.EnterChartSelect);
+            foreach (var p in Peers) Send(p, MessageType.ChartVote, new ChartVoteMessage { LevelId = id, LevelName = "test" });
+        }
+        public void Play()
+        {
+            Vote(1);
+            foreach (var p in Peers) Send(p, MessageType.DownloadComplete);
+            foreach (var p in Peers) Send(p, MessageType.Ready, new ReadyMessage { IsReady = true });
+            Assert.Equal(RoomState.Playing, Host.State);
+        }
+        public void Finish(Peer p) => Send(p, MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 15000 });
+        public void Dispose() => Host.Dispose();
+    }
+
+    sealed class Peer(int id) : IHostPlayer
+    {
+        public int TransportId => id;
+        public int UserId => id;
+        public byte PlayerId { get; set; }
+        public List<(MessageType Type, byte[] Payload)> Messages { get; } = [];
+        public void SendRaw(byte type, byte[] payload) => Messages.Add(((MessageType)type, payload));
+        public void SendEmpty(byte type) => SendRaw(type, []);
+        public void SendError(int code, string message) => throw new Exception(message);
+        public void Kick() => throw new Exception("kick");
+        public T Single<T>(MessageType type) => MemoryPackSerializer.Deserialize<T>(
+            Assert.Single(Messages, m => m.Type == type).Payload)!;
+    }
+}

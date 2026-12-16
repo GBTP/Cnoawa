@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Threading.Channels;
 using Cnoawa.Host;
 using CnoawaProtocol;
@@ -9,19 +10,25 @@ namespace Cnoawa;
 public class NodeConnection : IHostPlayer
 {
     readonly int _connId;
-    readonly TcpClient _tcp;
-    readonly NetworkStream _stream;
+    readonly TcpClient? _tcp;
+    readonly NetworkStream? _stream;
+    readonly WebSocket? _webSocket;
     readonly GameNode _node;
     readonly Channel<byte[]> _sendQueue = Channel.CreateBounded<byte[]>(512);
     readonly CancellationTokenSource _cts = new();
+    readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task Completion => _completed.Task;
 
-    DateTime _lastRecv = DateTime.UtcNow;
+    long _lastRecv = Environment.TickCount64;
+    int _droppedTouches;
+    public int DroppedTouchFrames => Volatile.Read(ref _droppedTouches);
     const int HeartbeatTimeoutSec = 30;
     const int PingIntervalSec = 15;
 
     public int ConnId => _connId;
     public bool IsAuthenticated { get; private set; }
     public int UserId { get; private set; }
+    public bool IsWatchConnection { get; private set; }
     public int? AuthorizedRoomId { get; private set; }
     public byte PlayerId { get; set; }
     public volatile NodeRoom? CurrentRoom;
@@ -38,6 +45,13 @@ public class NodeConnection : IHostPlayer
         _node = node;
     }
 
+    public NodeConnection(int connId, WebSocket webSocket, GameNode node)
+    {
+        _connId = connId;
+        _webSocket = webSocket;
+        _node = node;
+    }
+
     public async Task RunAsync(CancellationToken externalCt)
     {
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(externalCt, _cts.Token);
@@ -50,14 +64,16 @@ public class NodeConnection : IHostPlayer
         try
         {
             var headerBuf = new byte[4];
-            var payloadBuf = new byte[65536];
+            var payloadBuf = new byte[FrameCodec.MaxFrameSize + FrameCodec.HeaderSize];
 
             while (!ct.IsCancellationRequested)
             {
-                var frame = await FrameCodec.ReadFrameAsync(_stream, headerBuf, payloadBuf, ct);
+                var frame = _webSocket == null
+                    ? await FrameCodec.ReadFrameAsync(_stream!, headerBuf, payloadBuf, ct)
+                    : await FrameCodec.ReadWebSocketAsync(_webSocket, payloadBuf, ct);
                 if (frame == null) break;
 
-                _lastRecv = DateTime.UtcNow;
+                Interlocked.Exchange(ref _lastRecv, Environment.TickCount64);
                 var (type, payload) = frame.Value;
 
                 if (type == (MessageType)0xAA && payload.Length >= 2 && payload[0] == 0x55 && payload[1] == 0x01)
@@ -72,18 +88,20 @@ public class NodeConnection : IHostPlayer
         }
         catch (OperationCanceledException) { }
         catch (IOException) { }
+        catch (WebSocketException) { }
         catch (Exception ex)
         {
             Console.WriteLine($"[Cnoawa] 连接 #{_connId} 异常: {ex.Message}");
         }
         finally
         {
-            if (!_gracefulClose)
-                Close();
-            _node.RemoveConnection(_connId);
-            await writeTask;
-            await pingTask;
-            await authTimeoutTask;
+            try
+            {
+                if (!_gracefulClose) Close();
+                _node.RemoveConnection(_connId);
+                await Task.WhenAll(writeTask, pingTask, authTimeoutTask);
+            }
+            finally { _completed.TrySetResult(); }
         }
     }
 
@@ -93,8 +111,9 @@ public class NodeConnection : IHostPlayer
         {
             switch (type)
             {
+                case MessageType.WatchAuth:
                 case MessageType.Auth:
-                    HandleAuth(payload);
+                    HandleAuth(payload, type == MessageType.WatchAuth);
                     break;
                 case MessageType.Ping:
                     Send(FrameCodec.EncodeEmpty(MessageType.Pong));
@@ -110,6 +129,11 @@ public class NodeConnection : IHostPlayer
                     if (type == MessageType.LeaveRoom && CurrentRoom != null)
                     {
                         CurrentRoom.HandleLeaveRoom(this);
+                        return;
+                    }
+                    if (IsWatchConnection != (type == MessageType.WatchRoom) && CurrentRoom == null)
+                    {
+                        SendError(403, "连接角色与房间操作不符");
                         return;
                     }
                     if (CurrentRoom != null)
@@ -139,7 +163,7 @@ public class NodeConnection : IHostPlayer
         catch (OperationCanceledException) { }
     }
 
-    void HandleAuth(byte[] payload)
+    void HandleAuth(byte[] payload, bool watch)
     {
         if (IsAuthenticated) return;
 
@@ -168,11 +192,12 @@ public class NodeConnection : IHostPlayer
             return;
         }
 
-        IsAuthenticated = true;
+        IsWatchConnection = watch;
         UserId = result.Value.userId;
         AuthorizedRoomId = result.Value.roomId;
 
-        _node.DisconnectExistingUser(UserId, _connId);
+        IsAuthenticated = true;
+        if (!watch) _node.DisconnectExistingUser(UserId, _connId);
 
         SendMessage(MessageType.AuthResult, new AuthResultMessage
         {
@@ -188,6 +213,7 @@ public class NodeConnection : IHostPlayer
     {
         switch (type)
         {
+            case MessageType.CreateMatch:
             case MessageType.CreateRoom:
                 var create = MemoryPackSerializer.Deserialize<CreateRoomMessage>(payload);
                 if (create == null) return;
@@ -196,18 +222,24 @@ public class NodeConnection : IHostPlayer
                     SendError(403, "连接令牌中未包含房间ID");
                     return;
                 }
-                var maxPlayers = Math.Clamp(create.MaxPlayers, 2, 16);
-                var roomName = string.IsNullOrEmpty(create.RoomName) ? "未命名房间" : create.RoomName.Length > 50 ? create.RoomName[..50] : create.RoomName;
-                var room = _node.CreateRoom(AuthorizedRoomId.Value, roomName, maxPlayers, create.IsPrivate, this);
-                if (room == null)
+                if (!HostLogic.IsAllowedRoomSize(create.MaxPlayers))
                 {
-                    SendError(409, "房间ID已存在");
+                    SendError(400, "人数应为 2、4、8 或 16");
                     return;
                 }
-                room.AddPlayer(this);
+                var maxPlayers = create.MaxPlayers;
+                var roomName = string.IsNullOrEmpty(create.RoomName) ? "未命名房间" : create.RoomName.Length > 50 ? create.RoomName[..50] : create.RoomName;
+                var room = _node.CreateRoom(AuthorizedRoomId.Value, roomName, maxPlayers, create.IsPrivate, this, type == MessageType.CreateMatch);
+                if (room == null)
+                {
+                    SendError(409, "节点已满或房间号已被使用，请重新建房");
+                    return;
+                }
                 SendMessage(MessageType.CreateRoomResult, new CreateRoomResultMessage { Success = true });
                 break;
 
+            case MessageType.WatchRoom:
+            case MessageType.JoinMatch:
             case MessageType.JoinRoom:
                 var join = MemoryPackSerializer.Deserialize<JoinRoomMessage>(payload);
                 if (join == null) return;
@@ -215,6 +247,16 @@ public class NodeConnection : IHostPlayer
                 if (target == null)
                 {
                     SendMessage(MessageType.JoinRoomResult, new JoinRoomResultMessage { Success = false, Reason = "房间不存在" });
+                    return;
+                }
+                if (type == MessageType.WatchRoom)
+                {
+                    if (!target.TryWatch(this)) SendError(409, "该房间未开放观战或观战席已满");
+                    return;
+                }
+                if (target.IsMatch != (type == MessageType.JoinMatch))
+                {
+                    SendError(409, "该房间的比赛模式已改变，请刷新后重试");
                     return;
                 }
                 target.HandleJoin(this);
@@ -250,7 +292,13 @@ public class NodeConnection : IHostPlayer
 
     void Send(byte[] frame)
     {
-        if (!_sendQueue.Writer.TryWrite(frame))
+        // 观战快照可丢弃。为名单、结算等控制消息预留队列空间。
+        if (frame[4] == (byte)MessageType.TouchFrame && _sendQueue.Reader.Count >= 128)
+        {
+            Interlocked.Increment(ref _droppedTouches);
+            return;
+        }
+        if (!_sendQueue.Writer.TryWrite(frame) && !_cts.IsCancellationRequested && !_gracefulClose)
         {
             Console.WriteLine($"[Cnoawa] #{_connId} 发送队列满，断开连接");
             Close();
@@ -263,14 +311,20 @@ public class NodeConnection : IHostPlayer
         {
             await foreach (var frame in _sendQueue.Reader.ReadAllAsync(ct))
             {
-                await _stream.WriteAsync(frame, ct);
+                if (_webSocket == null) await _stream!.WriteAsync(frame, ct);
+                else await _webSocket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
             }
         }
-        catch { }
+        catch { Close(); return; }
 
         if (_gracefulClose)
         {
-            await Task.Delay(50);
+            if (_webSocket?.State == WebSocketState.Open)
+            {
+                using var timeout = new CancellationTokenSource(1000);
+                try { await _webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token); }
+                catch { }
+            }
             Close();
         }
     }
@@ -283,7 +337,7 @@ public class NodeConnection : IHostPlayer
             {
                 await Task.Delay(PingIntervalSec * 1000, ct);
 
-                if ((DateTime.UtcNow - _lastRecv).TotalSeconds > HeartbeatTimeoutSec)
+                if (Environment.TickCount64 - Interlocked.Read(ref _lastRecv) > HeartbeatTimeoutSec * 1000L)
                 {
                     Console.WriteLine($"[Cnoawa] #{_connId} 心跳超时，断开");
                     Close();
@@ -308,6 +362,6 @@ public class NodeConnection : IHostPlayer
     {
         _cts.Cancel();
         _sendQueue.Writer.TryComplete();
-        try { _tcp.Close(); } catch { }
+        try { _tcp?.Close(); _webSocket?.Abort(); } catch { }
     }
 }

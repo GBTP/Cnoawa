@@ -256,6 +256,33 @@ namespace CnoawaProtocol
         public int Rank { get; set; }
     }
 
+    // 作为独立消息扩展 v2，不向旧的 MemoryPack 类型追加成员。
+    public enum RoomNotice : byte
+    {
+        RandomUnavailable = 1,
+        DownloadFailed = 2,
+        DownloadTimeout = 3,
+        PlayerTimedOut = 4
+    }
+
+    [MemoryPackable]
+    public partial class RoomNoticeMessage
+    {
+        public RoomNotice Reason { get; set; }
+        public byte PlayerId { get; set; }
+    }
+
+    [MemoryPackable]
+    public partial class WatchStateMessage
+    {
+        public int RoomId { get; set; }
+        public int Round { get; set; }
+        public RoomState State { get; set; }
+        public int LevelId { get; set; }
+        public string LevelName { get; set; } = "";
+        public PlayerInfo[] Players { get; set; } = System.Array.Empty<PlayerInfo>();
+    }
+
     // === 通用 ===
 
     [MemoryPackable]

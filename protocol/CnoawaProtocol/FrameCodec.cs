@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -49,6 +50,27 @@ namespace CnoawaProtocol
             var type = (MessageType)buf[0];
             var payload = len > 1 ? buf.AsSpan(1, len - 1).ToArray() : Array.Empty<byte>();
             return (type, payload);
+        }
+
+        // 一个 WebSocket 二进制消息 = 一条完整的 v2 帧。不能假定一次 ReceiveAsync 就会收齐。
+        public static async Task<(MessageType type, byte[] payload)?> ReadWebSocketAsync(
+            WebSocket socket, byte[] buffer, CancellationToken ct)
+        {
+            int used = 0;
+            while (true)
+            {
+                if (used >= buffer.Length) throw new InvalidDataException("WebSocket frame too large");
+                var read = await socket.ReceiveAsync(new ArraySegment<byte>(buffer, used, buffer.Length - used), ct)
+                    .ConfigureAwait(false);
+                if (read.MessageType == WebSocketMessageType.Close) return null;
+                if (read.MessageType != WebSocketMessageType.Binary) throw new InvalidDataException("Expected binary");
+                used += read.Count;
+                if (read.EndOfMessage) break;
+            }
+            if (used <= HeaderSize || used > MaxFrameSize + HeaderSize ||
+                BinaryPrimitives.ReadUInt32LittleEndian(buffer) != used - HeaderSize)
+                throw new InvalidDataException("Invalid frame length");
+            return ((MessageType)buffer[HeaderSize], buffer.AsSpan(HeaderSize + 1, used - HeaderSize - 1).ToArray());
         }
 
         static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, int offset, int count, CancellationToken ct)

@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using Cnoawa.Host;
 using System.Security.Cryptography;
 using CnoawaProtocol;
 using Microsoft.IdentityModel.Tokens;
@@ -12,7 +14,9 @@ public class GameNode
 {
     const int MaxPlayersPerRoom = 16;
 
-    readonly ushort _port;
+    readonly IPEndPoint? _tcpEndpoint;
+    readonly object _roomLock = new();
+    readonly object _connectionLock = new();
     readonly ConcurrentDictionary<int, NodeConnection> _connections = new();
     readonly ConcurrentDictionary<int, NodeRoom> _rooms = new();
     TcpListener _listener = null!;
@@ -24,18 +28,20 @@ public class GameNode
     string _jwtAudience = "";
 
     public string ApiUrl { get; set; } = "";
-    public string NodeToken { get; set; } = "";
-    public int MaxRooms { get; set; } = 50;
-    public int MaxConnections => MaxRooms * MaxPlayersPerRoom;
+    public volatile string NodeToken = "";
+    public ushort WebSocketPort { get; init; }
+    public bool AcceptingRooms => string.IsNullOrEmpty(DrainFile) || !File.Exists(DrainFile);
+    public string? DrainFile { get; init; }
+    public int MaxRooms { get; init; } = 50;
+    public int MaxConnections => MaxRooms * (MaxPlayersPerRoom + HostLogic.MaxSpectators) + 4;
     public int ActiveRoomCount => _rooms.Count;
     public int ActiveConnectionCount => _connections.Count;
     public Func<Task>? OnRoomStateChanged { get; set; }
-    public TaskCompletionSource ListeningReady { get; } = new();
+    public TaskCompletionSource<ushort> ListeningReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public GameNode(ushort port)
-    {
-        _port = port;
-    }
+    public GameNode(ushort port) : this(port == 0 ? null : new IPEndPoint(IPAddress.Any, port)) { }
+
+    internal GameNode(IPEndPoint? tcpEndpoint) => _tcpEndpoint = tcpEndpoint;
 
     public void ConfigureJwt(string publicKeyPem, string issuer, string audience)
     {
@@ -50,65 +56,80 @@ public class GameNode
     public async Task RunAsync(CancellationToken ct)
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        _listener = new TcpListener(IPAddress.Any, _port);
-        _listener.Server.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true);
-        _listener.Start();
-        ListeningReady.TrySetResult();
-        Console.WriteLine($"[Cnoawa] 游戏节点启动，端口: {_port}");
-
-        _ = Task.Run(() => CleanupLoop(_cts.Token), _cts.Token);
-
+        if (_tcpEndpoint == null && WebSocketPort == 0)
+            throw new InvalidOperationException("必须启用 TCP 或 WebSocket 端口");
+        await using var web = WebSocketPort == 0 ? null : WebSocketListener.Create(this, WebSocketPort);
         try
         {
-            while (!_cts.Token.IsCancellationRequested)
+            using var stopping = web?.Lifetime.ApplicationStopping.Register(_cts.Cancel);
+            if (web != null) await web.StartAsync(_cts.Token);
+            if (_tcpEndpoint != null)
             {
-                try
-                {
-                    var tcp = await _listener.AcceptTcpClientAsync(_cts.Token);
-
-                    if (_connections.Count >= MaxConnections)
-                    {
-                        tcp.Close();
-                        continue;
-                    }
-
-                    tcp.NoDelay = true;
-                    tcp.SendBufferSize = 256 * 1024;
-                    tcp.ReceiveBufferSize = 256 * 1024;
-
-                    var connId = Interlocked.Increment(ref _nextConnId);
-                    var conn = new NodeConnection(connId, tcp, this);
-                    _connections[connId] = conn;
-
-                    var endpoint = tcp.Client.RemoteEndPoint?.ToString() ?? "unknown";
-                    Console.WriteLine($"[Cnoawa] 新连接: #{connId} ({endpoint})");
-
-                    _ = conn.RunAsync(_cts.Token);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[Cnoawa] Accept 异常: {ex.Message}");
-                    await Task.Delay(100);
-                }
+                _listener = new TcpListener(_tcpEndpoint);
+                _listener.Start();
+                Console.WriteLine($"[Cnoawa] TCP 监听 {_listener.LocalEndpoint}");
+            }
+            ListeningReady.TrySetResult(_listener == null ? (ushort)0 : (ushort)((IPEndPoint)_listener.LocalEndpoint).Port);
+            _ = CleanupLoop(_cts.Token);
+            if (_listener == null)
+            {
+                await Task.Delay(Timeout.Infinite, _cts.Token);
+                return;
+            }
+            while (!_cts.IsCancellationRequested)
+            {
+                var tcp = await _listener.AcceptTcpClientAsync(_cts.Token);
+                tcp.NoDelay = true;
+                tcp.SendBufferSize = 256 * 1024;
+                tcp.ReceiveBufferSize = 256 * 1024;
+                var conn = Admit(id => new NodeConnection(id, tcp, this));
+                if (conn == null) tcp.Dispose();
+                else _ = conn.RunAsync(_cts.Token);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { ListeningReady.TrySetCanceled(); }
+        catch (Exception ex)
+        {
+            ListeningReady.TrySetException(ex);
+            throw;
+        }
         finally
         {
-            _listener.Stop();
-            _listener.Server.Close();
-            foreach (var conn in _connections.Values)
-                conn.Close();
+            _cts.Cancel();
+            _listener?.Stop();
+            NodeConnection[] connections;
+            lock (_connectionLock) connections = _connections.Values.ToArray();
+            foreach (var conn in connections) conn.Close();
+            await Task.WhenAll(connections.Select(conn => conn.Completion));
+            if (web != null) await web.StopAsync();
             Console.WriteLine("[Cnoawa] 节点已停止");
         }
+    }
+
+    NodeConnection? Admit(Func<int, NodeConnection> make)
+    {
+        lock (_connectionLock)
+        {
+            if (_cts.IsCancellationRequested || _connections.Count >= MaxConnections) return null;
+            var conn = make(++_nextConnId);
+            _connections[conn.ConnId] = conn;
+            return conn;
+        }
+    }
+
+    internal async Task RunWebSocketAsync(WebSocket socket, CancellationToken request)
+    {
+        var conn = Admit(id => new NodeConnection(id, socket, this));
+        if (conn == null) return;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, request);
+        await conn.RunAsync(lifetime.Token);
     }
 
     public void DisconnectExistingUser(int userId, int exceptConnId)
     {
         foreach (var conn in _connections.Values)
         {
-            if (conn.UserId == userId && conn.IsAuthenticated && conn.ConnId != exceptConnId)
+            if (conn.UserId == userId && conn.IsAuthenticated && !conn.IsWatchConnection && conn.ConnId != exceptConnId)
             {
                 Console.WriteLine($"[Cnoawa] 顶号: userId={userId}, 踢掉旧连接 #{conn.ConnId}");
                 conn.Close();
@@ -122,6 +143,8 @@ public class GameNode
         {
             if (conn.CurrentRoom != null)
                 conn.CurrentRoom.RemovePlayer(conn);
+            if (conn.DroppedTouchFrames > 0)
+                Console.WriteLine($"[Cnoawa] 观战 #{connId} 发送积压，跳过 {conn.DroppedTouchFrames} 帧");
             Console.WriteLine($"[Cnoawa] 连接断开: #{connId}");
         }
     }
@@ -132,19 +155,21 @@ public class GameNode
         return room;
     }
 
-    public NodeRoom? CreateRoom(int roomId, string roomName, int maxPlayers, bool isPrivate, NodeConnection creator)
+    public NodeRoom? CreateRoom(int roomId, string roomName, int maxPlayers, bool isPrivate, NodeConnection creator,
+        bool isMatch = false)
     {
-        var room = new NodeRoom(roomId, roomName, maxPlayers, isPrivate, creator, ApiUrl, NodeToken);
-        room.OnStateChanged = NotifyRoomStateChanged;
-        room.OnRoomEmpty = RemoveRoom;
-        if (!_rooms.TryAdd(roomId, room))
+        lock (_roomLock)
         {
-            room.Dispose();
-            return null;
+            if (!AcceptingRooms || _rooms.Count >= MaxRooms || _rooms.ContainsKey(roomId)) return null;
+            var room = new NodeRoom(roomId, roomName, maxPlayers, isPrivate, creator, ApiUrl, () => NodeToken, isMatch);
+            room.AddPlayer(creator);
+            room.OnStateChanged = NotifyRoomStateChanged;
+            room.OnRoomEmpty = RemoveRoom;
+            _rooms[roomId] = room;
+            Console.WriteLine($"[Cnoawa] 创建房间 #{roomId}");
+            NotifyRoomStateChanged();
+            return room;
         }
-        Console.WriteLine($"[Cnoawa] 房间创建: #{roomId} \"{roomName}\" (创建者: userId={creator.UserId})");
-        NotifyRoomStateChanged();
-        return room;
     }
 
     public void RemoveRoom(int roomId)
@@ -171,6 +196,7 @@ public class GameNode
                 MaxPlayers = info.MaxPlayers,
                 Status = info.Status,
                 IsPrivate = info.IsPrivate,
+                IsMatch = r.IsMatch,
                 SelectedLevelId = info.SelectedLevelId,
                 SelectedLevelName = info.SelectedLevelName
             };
@@ -253,6 +279,7 @@ public class RoomInfo
     public int MaxPlayers { get; set; }
     public string Status { get; set; } = "Lobby";
     public bool IsPrivate { get; set; }
+    public bool IsMatch { get; set; }
     public int? SelectedLevelId { get; set; }
     public string? SelectedLevelName { get; set; }
 }

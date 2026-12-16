@@ -1,117 +1,106 @@
-# Cnoawa - Community Node of Anoawa
+# Cnoawa · Anoawa 联机节点
 
-Anoawa 社区音游的联机游戏节点服务器。社区成员可自行部署，为玩家提供低延迟的联机对战服务。
+Cnoawa 是 [Anoawa](https://github.com/GBTP/Anoawa) 的独立游戏节点。Bnoawa 负责账号、分配房号、列出房间和签发短期连接票据。Cnoawa 在本地验签，维护房间、投票、准备、成绩和观战。API 升级期间，已连入节点的对局仍可继续。选取随机谱面和下载资源仍依赖相应的在线服务。
 
-## 什么是 Cnoawa？
+## 运行
 
-[Anoawa](https://github.com/GBTP/Anoawa) 是一款基于 Arcaea 玩法的社区音乐游戏。Cnoawa 是它的联机节点服务器——玩家创建房间后，游戏客户端直接通过 TCP 连接到 Cnoawa 节点进行实时对战。
+需要 .NET 10 SDK 和管理员签发的节点注册密钥。部署编译成品时需要 ASP.NET Core 10 运行时。下列示例使用占位域名，启动前通过服务的环境文件设置 `NODE_REGISTRATION_KEY`。
 
-任何人都可以部署自己的 Cnoawa 节点，为社区提供联机服务。
+```sh
+dotnet build src/Cnoawa/Cnoawa.csproj -c Release
+dotnet test Cnoawa.slnx -c Release
 
-## 特性
+# TCP 直连
+dotnet run --project src/Cnoawa -c Release --no-build -- \
+  7776 https://api.example.org play.example.org "比赛节点" "欢迎"
 
-- **去中心化架构**：多个社区节点并存，玩家可选择延迟最低的节点
-- **本地 JWT 验签**：注册时获取主 API 的 RSA 公钥，后续玩家认证完全在本地完成，不依赖主 API
-- **完整房间生命周期**：大厅 → 投票选曲 → 下载谱面 → 游戏同步 → 结算
-- **竞技/娱乐双模式**：娱乐模式支持技能系统（干扰、增益、对抗）
-- **自动更新**：通过 `run.sh` 脚本循环运行，管理员可远程触发更新
+# 官方节点仅提供 WSS。外层 nginx 和 CDN 需要预先接通，下文有配置
+CNOAWA_WS_PORT=7777 CNOAWA_MAX_ROOMS=5 CNOAWA_DRAIN_FILE=/run/cnoawa/drain \
+  dotnet run --project src/Cnoawa -c Release --no-build -- \
+  0 https://api.example.org - "官方节点" "欢迎"
 
-## 环境要求
-
-- [.NET 10 SDK](https://dotnet.microsoft.com/download)
-- 一个可从公网访问的 TCP 端口
-- Anoawa 管理员提供的节点注册密钥
-
-## 快速开始
-
-### 1. 获取注册密钥
-
-联系 Anoawa 管理员，在管理面板的「联机管理」中创建节点注册密钥。
-
-### 2. 构建并运行
-
-```bash
-git clone https://github.com/GBTP/Cnoawa.git
-cd Cnoawa
-
-# 直接运行
-dotnet run --project src/Cnoawa/Cnoawa.csproj -- \
-  你开放的tcp端口 \
-  问inokana要api地址 \
-  你的公网地址 \
-  "节点名称" \
-  "欢迎来玩" \
-  "你的注册密钥"
+# 同一进程接受两种连接。两个入口的玩家可以进入同一房间
+CNOAWA_WS_PORT=7777 CNOAWA_MAX_ROOMS=5 \
+  dotnet run --project src/Cnoawa -c Release --no-build -- \
+  7776 https://api.example.org play.example.org "双线路节点" "欢迎"
 ```
 
-### 3. 生产部署（推荐）
+命令行参数顺序为 `<tcpPort> <apiUrl> <publicAddress> [name] [message] [registrationKey]`。建议用环境变量提供密钥。`run.sh` 接受同一组参数，退出后会拉取代码、重新构建并启动。升级前请先停止分配新房，等当前房间全部结束。
 
-使用 `run.sh` 脚本自动更新运行：
+| 配置 | 用途 |
+| --- | --- |
+| `tcpPort` | 公网直连使用 1024 至 65535。填 0 关闭 TCP 入口，同时必须启用 WebSocket |
+| `publicAddress` | TCP 公网 IPv4 或域名。仅用 WSS 时传 `-`，API 对外只列出配置的 WSS 入口 |
+| `CNOAWA_WS_PORT` | 缺省为 0。正值启用 `127.0.0.1:<port>/ws`，由同机代理处理 TLS |
+| `CNOAWA_MAX_ROOMS` | 1 至 100，默认 50。节点建房硬上限与 API 上报一致。小型同机试运行建议从 5 开始 |
+| `CNOAWA_DRAIN_FILE` | 指定文件存在时拒绝新建房，老房仍可继续和加入。删除该文件恢复。API 在下一次心跳获知变更 |
 
-```bash
-chmod +x run.sh
-./run.sh 你开放的tcp端口 问inokana要api地址 你的公网地址 "节点名称" "欢迎来玩" "你的注册密钥"
+## WSS 和 CDN
+
+每个节点实例使用独立的注册密钥。先在 Bnoawa 的持久化配置中设置以**注册密钥数字 ID** 为索引的入口。下面示例的 ID 是 42。入口由管理员配置，注册请求只声明能力。可配置 1 至 4 条 WSS 线路，所有线路都应落到同一个 Cnoawa 进程。运行时使用的路径是 `/ws`。
+
+```json
+{
+  "Multiplayer": {
+    "RoomDatabase": "/var/lib/bnoawa/rooms.db",
+    "Nodes": {
+      "42": {
+        "Mode": "manual",
+        "WssUrls": ["wss://play-a.example.org/ws", "wss://play-b.example.org/ws"]
+      }
+    }
+  }
+}
 ```
 
-脚本会自动 `git pull` → 构建 → 运行，进程退出后自动拉取最新代码并重启。管理员可通过后台远程触发节点更新。
+`RoomDatabase` 可以省略，默认使用主库文件路径加 `.rooms.db`。确认该目录可写且在 API 版本切换时保留。首次切换到持久化房号前先结束旧版活跃房，旧版只存在内存中的房号无法补录。
 
-注册密钥也可通过环境变量传入：
+- `manual` 只允许新版客户端手选该节点，任何有建房权限的新版用户均可以选择。
+- `auto` 是默认值，接受自动分配和手选。自动分配优先匹配线路偏好，再按占用比例选节点。手选失败不会改派其他节点。
+- `drain` 暂停新建房，已有房的列表、按号查询、加入和观战仍然可用。
 
-```bash
-export NODE_REGISTRATION_KEY="你的注册密钥"
-./run.sh 7776 https://api.anoawa.com 你的公网地址 "节点名称" "欢迎来玩"
+nginx 的 TLS 站点可加入以下独立路由。请把端口改为本机的 `CNOAWA_WS_PORT`。API 发布时使用的普通 HTTP 代理不处理此路径。
+
+```nginx
+location = /ws {
+    proxy_pass http://127.0.0.1:7777;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+    proxy_buffering off;
+    proxy_cache off;
+}
 ```
 
-## 参数说明
+在 CDN 开启 WebSocket 升级，保留路径，确认域名、证书、回源和长连接超时。注册时 Bnoawa 会通过已配置的入口验证应用层握手。启用 TCP 时该入口也需可达。若配置多条 WSS，至少有一条必须可用，验证成功的线路排在前面。玩家连接前可切换同节点备用线路，已认证的连接断开后需要重新加入。双线路节点会公开直连地址。
 
-| 参数 | 必填 | 说明 |
-|------|------|------|
-| `port` | 是 | TCP 监听端口 |
-| `apiUrl` | 是 | 主 API 地址 |
-| `publicAddress` | 是 | 本节点公网地址（IP 或域名），客户端通过此地址连接 |
-| `name` | 否 | 节点名称，显示给玩家（默认：`节点-主机名`） |
-| `message` | 否 | 节点寄语（默认：`欢迎`） |
-| `registrationKey` | 否 | 注册密钥，也可通过 `NODE_REGISTRATION_KEY` 环境变量传入 |
+## 比赛观战
 
-## 架构概览
+- 普通竞技房和娱乐房没有触点流。比赛房独立显示参赛确认与观战入口。每房 2、4、8 或 16 名选手，外加最多 8 名只读观众。
+- 在线选手和观众使用不同的认证消息。同一账号开启网页观战不会把参赛连接挤掉。观众可以中途进入满房，不参与投票、准备、技能、房主接替和排名。
+- 客户端在比赛进行、计时器运行、游戏在前台且存在观众时分享触点。约 60 Hz，按下和抬起及时发送，空闲约 10 Hz。服务器每名选手每秒最多转发 90 帧，给每帧写入实际座号和局号。积压时可以跳过触摸快照。
+- 游戏客户端可直接观战。网页 `/watch` 支持登录后通过 WSS 直播，或在本地打开 `.awatch` 回放。LAN 赛事可由同网段的游戏客户端观战及录制。大量观众建议从导播席做一次转播。
+- 默认观战缓冲 300 ms，可选 100 或 600 ms。实际延迟还受网络、屏幕刷新和设备调度影响。此功能显示触摸、统计和结算，不传输音频、视频或谱面资源。
 
-```
-主 API（云端）              Cnoawa 节点（社区部署）           游戏客户端
-├── 节点注册/心跳      ←→  ├── TCP 监听               ←→  ├── TCP 长连接
-├── 房间列表聚合            ├── JWT 本地验签                ├── 认证
-└── 房间分配                ├── 房间状态机                  └── 实时游戏消息
-                            └── 心跳上报
-```
+## 房间和恢复
 
-### 房间状态机
+1. 大厅进入 30 秒选曲，所有玩家投完可提前完成。全员随机失败会通知玩家返回大厅。
+2. 下载上限 180 秒。进度达到 100% 仍需显式完成确认。全员完成后开始 30 秒准备倒计时，全员准备则立即开始。
+3. 进入游玩后，首次加载允许 90 秒。收到加载确认或第一条分数后改用 30 秒成绩更新超时。只按仍在房内的选手检查完成条件。
+4. 结算后自动回大厅。选手都离开时关闭观战连接。API 心跳登记丢失会触发重新注册和全量上报，旧房后续随机选曲使用新的注册信息。
 
-```
-Lobby → ChartSelect → Downloading → Playing → Lobby（循环）
-```
+API 预占建房名额 70 秒，首次房号登记的有效期为 2 分钟，活跃房每次上报续约至 15 分钟后。恢复依赖相同的作品、注册密钥和节点标识。TCP 节点需保持所填地址和端口一致。目录仅保存获准的房号、归属、房名、模式、可见性和有效期。节点进程重启仍会中断对局。
 
-- **Lobby**：玩家加入/离开、准备、房主设置
-- **ChartSelect**：30 秒投票选曲，全员投完或超时后随机抽取
-- **Downloading**：各客户端下载谱面并上报进度，全员就绪后倒计时开始
-- **Playing**：实时同步 combo/score，娱乐模式可释放技能
-- 游戏结束后广播排名，房间自动回到 Lobby
+## 协议和测试
 
-### TCP 协议
+协议版本为 2，原消息布局保留。TCP 按字节流读取。WebSocket 使用一条二进制消息承载一条完整帧，允许底层分片。帧采用 4 字节小端长度、1 字节类型和负载，长度含类型且最多 65536 字节。多数消息使用 MemoryPack。心跳间隔 15 秒，超过 30 秒未收到数据会断开。
 
-基于 MemoryPack 二进制序列化的自定义帧协议：
+新增消息见 [MessageType.cs](protocol/CnoawaProtocol/MessageType.cs)。[TouchFrame.cs](protocol/CnoawaProtocol/TouchFrame.cs) 定义单帧快照，包括谱面毫秒值、屏幕尺寸、分数、连击、各判定数和最多 16 个带编号的归一化触点，原点为左下角。每帧负载为 38 字节加每个触点 8 字节。
 
-```
-[4字节 帧长度 uint32 LE][1字节 MessageType][MemoryPack payload]
-```
-
-- 最大帧 64KB
-- 15 秒 Ping/Pong 心跳保活
-- 30 秒无响应自动断开
-
-## 网络要求
-
-- 节点必须有公网可达的 TCP 端口（不能在 NAT 后面，除非做了端口映射）
-- 注册时主 API 会通过 TCP 探测验证节点可达性
-- 建议使用固定 IP 或 DDNS 域名
+[房间回归](tests/Cnoawa.Tests/RoomTests.cs) 覆盖掉线、超时、随机失败、名单和只读席位。[集成测试](tests/Cnoawa.Tests/NodeIntegrationTests.cs) 使用本机回环、临时证书和测试身份验证 TCP 与 WSS 混合房、分片、重注册、选曲和结算。修改 `protocol` 目录时，同步更新 Anoawa 下 `Assets/Plugins/CnoawaProtocol` 和 `Assets/Plugins/CnoawaHostLogic` 的同名源文件，保持 C# 9 兼容。
 
 ## 许可证
 
