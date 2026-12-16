@@ -78,8 +78,11 @@ public class NodeConnection : IHostPlayer
 
                 if (type == (MessageType)0xAA && payload.Length >= 2 && payload[0] == 0x55 && payload[1] == 0x01)
                 {
+                    _closingProbe = _webSocket != null && !IsAuthenticated;
                     Send(FrameCodec.Encode((MessageType)0xAA, new byte[] { 0x55, 0x02 }));
                     CloseAfterSend();
+                    // 等待期间仍计入连接上限，停服时也能取消该连接。
+                    if (_closingProbe) await writeTask;
                     break;
                 }
 
@@ -321,9 +324,21 @@ public class NodeConnection : IHostPlayer
         {
             if (_webSocket?.State == WebSocketState.Open)
             {
-                using var timeout = new CancellationTokenSource(1000);
-                try { await _webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token); }
-                catch { }
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(1000);
+                try
+                {
+                    // 探针分支已结束接收，可以等对端确认关闭。立即 Abort 会让代理丢弃刚发出的应答。
+                    // 踢人时可能仍在读消息，保持单读者，只关闭输出。
+                    if (_closingProbe)
+                    {
+                        await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token);
+                        _cts.Cancel();
+                        return;
+                    }
+                    await _webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token);
+                }
+                catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException or InvalidOperationException) { }
             }
             Close();
         }
@@ -351,6 +366,7 @@ public class NodeConnection : IHostPlayer
     }
 
     volatile bool _gracefulClose;
+    volatile bool _closingProbe;
 
     public void CloseAfterSend()
     {

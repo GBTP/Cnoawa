@@ -20,6 +20,64 @@ namespace Cnoawa.Tests;
 // Every listener binds to an ephemeral loopback port. No account, DNS, CDN or external service required.
 public sealed class NodeIntegrationTests
 {
+    [Theory]
+    [InlineData("ack")]
+    [InlineData("dispose")]
+    [InlineData("silent")]
+    [InlineData("shutdown")]
+    public async Task WebSocketProbeDeliversReplyBeforeClosing(string peer)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        using var tls = Certificate();
+        var node = new GameNode(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = node.RunAsync(ct);
+        await using var web = WebSocketListener.Create(node, 0, tls);
+        try
+        {
+            await node.ListeningReady.Task.WaitAsync(ct);
+            await web.StartAsync(ct);
+            var url = new Uri(web.Urls.Single().Replace("https:", "wss:") + "/ws");
+            int count = peer is "silent" or "shutdown" ? 1 : 8;
+            for (int i = 0; i < count; i++)
+            {
+                using var socket = new ClientWebSocket();
+                socket.Options.RemoteCertificateValidationCallback = (_, cert, _, _) => tls.Equals(cert);
+                await socket.ConnectAsync(url, ct);
+                await socket.SendAsync(new byte[] { 3, 0, 0, 0, 0xAA, 0x55, 1 }, WebSocketMessageType.Binary, true, ct);
+                var buffer = new byte[32];
+                var reply = await FrameCodec.ReadWebSocketAsync(socket, buffer, ct);
+                Assert.True(reply.HasValue);
+                Assert.Equal((MessageType)0xAA, reply.Value.type);
+                Assert.Equal(new byte[] { 0x55, 2 }, reply.Value.payload);
+                // Bnoawa 的可达性检查收到完整应答就释放连接。
+                if (peer == "dispose") continue;
+                Assert.Null(await FrameCodec.ReadWebSocketAsync(socket, buffer, ct));
+                Assert.Equal(WebSocketCloseStatus.NormalClosure, socket.CloseStatus);
+                if (peer == "ack") await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct);
+                if (peer == "silent")
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    while (node.ActiveConnectionCount != 0) await Task.Delay(20, timeout.Token);
+                }
+                if (peer == "shutdown")
+                {
+                    await deadline.CancelAsync();
+                    await serving.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+            }
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            while (node.ActiveConnectionCount != 0) await Task.Delay(20, cleanup.Token);
+        }
+        finally
+        {
+            await deadline.CancelAsync();
+            await serving;
+            await web.StopAsync();
+        }
+        Assert.Equal(0, node.ActiveConnectionCount);
+    }
+
     [Fact]
     public async Task MixedMatchSurvivesRegistrationLossAndStreamsOnlyToObservers()
     {
