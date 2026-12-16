@@ -268,6 +268,36 @@ public class RoomTests
     }
 
     [Fact]
+    public void AllViewersReceiveTheSameColorSnapshotAndLocalLogicIsNeverForwarded()
+    {
+        using var r = new Room(match: true);
+        var first = new Peer(81);
+        var second = new Peer(82);
+        Assert.True(r.Host.TryWatch(first));
+        r.Play(synchronized: true);
+        foreach (var p in r.Peers) r.Load(p);
+        Assert.True(r.Host.TryWatch(second));
+        var frame = new TouchFrame
+        {
+            Count = 1, ColorCount = 1,
+            Colors = [new ArcColorState { ColorId = 102, TouchId = 55, Flags = ArcColorFlags.Bound | ArcColorFlags.Touching }],
+            Logic = new LogicFrame { InputCount = 1, Inputs = [new ReplayInput { TouchId = 55, Phase = 1 }] }
+        };
+        frame.Points[0] = new TouchFrame.Point { Id = 55, X = 1234, Y = 5678 };
+        r.Host.HandleMessage(r.Peers[0], MessageType.TouchFrame, frame.Encode());
+        frame.Logic = null;
+        r.Host.HandleMessage(r.Peers[0], MessageType.TouchFrame, frame.Encode());
+        var snapshot = Assert.Single(first.Messages, m => m.Type == MessageType.TouchFrame).Payload;
+        Assert.Same(snapshot, Assert.Single(second.Messages, m => m.Type == MessageType.TouchFrame).Payload);
+        Assert.True(TouchFrame.TryDecode(snapshot, out var decoded));
+        Assert.Equal(1, decoded!.Round);
+        Assert.Equal(r.Peers[0].PlayerId, decoded.PlayerId);
+        Assert.Equal(frame.Points[0], decoded.Points[0]);
+        Assert.Equal(frame.Colors[0], Assert.Single(decoded.Colors));
+        Assert.Null(decoded.Logic);
+    }
+
+    [Fact]
     public void ProgressAndReadinessDoNotSubstituteForDownloadConfirmation()
     {
         using var r = new Room();

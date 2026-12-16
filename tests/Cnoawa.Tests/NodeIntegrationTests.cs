@@ -149,9 +149,12 @@ public sealed class NodeIntegrationTests
             Assert.Equal(1, received.Round);
             Assert.Equal(touches.Points[0], received.Points[0]);
             touches.Count = 0;
+            touches.ColorCount = 1;
+            touches.Colors = [new ArcColorState { ColorId = 4, TouchId = -1, Flags = ArcColorFlags.Released }];
             await guest.Raw(MessageType.TouchFrame, touches.Encode());
             Assert.True(TouchFrame.TryDecode(await viewer.Expect(MessageType.TouchFrame), out var lifted));
             Assert.Equal(0, lifted!.Count);
+            Assert.Equal(touches.Colors[0], Assert.Single(lifted.Colors));
             await guest.Send(MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 2000 });
             await creator.Send(MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 15000 });
             foreach (var p in new[] { creator, guest, viewer })
