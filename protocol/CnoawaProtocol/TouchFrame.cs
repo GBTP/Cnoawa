@@ -14,7 +14,7 @@ namespace CnoawaProtocol
         const int PointBytes = 8;
 
         // 按需追加版本、标记、颜色数和颜色快照。逻辑帧只允许出现在本地文件。
-        const byte Version = 1, HasLogic = 1, Truncated = 2;
+        const byte Version = 1, HasLogic = 1, Truncated = 2, HasTilt = 4, HasExtensions = 8;
         const int ExtensionHeader = 4, ColorBytes = 16;
         const int LogicHeader = 16, InputBytes = 20, JudgementBytes = 32;
 
@@ -39,6 +39,8 @@ namespace CnoawaProtocol
         public static ushort Normalize(float position, int size) =>
             (ushort)Math.Round(Math.Clamp(position / Math.Max(size, 1), 0f, 1f) * 65535f);
 
+        bool IncludesTilt => Logic != null && Logic.Tilt != 0f;
+
         public int EncodedSize
         {
             get
@@ -47,7 +49,9 @@ namespace CnoawaProtocol
                 if (ColorCount != 0 || ColorsTruncated || Logic != null)
                     size += ExtensionHeader + ColorCount * ColorBytes;
                 if (Logic != null)
-                    size += LogicHeader + Logic.InputCount * InputBytes + Logic.JudgementCount * JudgementBytes;
+                    size += LogicHeader + (IncludesTilt ? sizeof(float) : 0)
+                        + Logic.InputCount * InputBytes + Logic.JudgementCount * JudgementBytes
+                        + Logic.Extensions.Length;
                 return size;
             }
         }
@@ -57,7 +61,8 @@ namespace CnoawaProtocol
             if ((uint)Count > MaxTouches) throw new ArgumentOutOfRangeException(nameof(Count));
             if ((uint)ColorCount > (Logic == null ? MaxNetworkColors : MaxLocalColors) || ColorCount > Colors.Length)
                 throw new ArgumentOutOfRangeException(nameof(ColorCount));
-            if (Logic != null && ((uint)Logic.InputCount > ushort.MaxValue || Logic.InputCount > Logic.Inputs.Length ||
+            if (Logic != null && (!ValidTilt(Logic.Tilt) ||
+                (uint)Logic.InputCount > ushort.MaxValue || Logic.InputCount > Logic.Inputs.Length ||
                 (uint)Logic.JudgementCount > ushort.MaxValue || Logic.JudgementCount > Logic.Judgements.Length))
                 throw new ArgumentOutOfRangeException(nameof(Logic));
             int size = EncodedSize;
@@ -102,7 +107,8 @@ namespace CnoawaProtocol
             if (j == bytes.Length) return;
 
             bytes[j] = Version;
-            bytes[j + 1] = (byte)((Logic != null ? HasLogic : 0) | (ColorsTruncated ? Truncated : 0));
+            bytes[j + 1] = (byte)((Logic != null ? HasLogic : 0) | (ColorsTruncated ? Truncated : 0)
+                | (IncludesTilt ? HasTilt : 0) | (Logic != null && !Logic.Extensions.IsEmpty ? HasExtensions : 0));
             Put16(bytes, j + 2, (ushort)ColorCount);
             j += ExtensionHeader;
             for (int i = 0; i < ColorCount; i++, j += ColorBytes)
@@ -123,6 +129,11 @@ namespace CnoawaProtocol
             PutFloat(bytes, j + 8, logic.Speed);
             Put(bytes, j + 12, Pair((ushort)logic.InputCount, (ushort)logic.JudgementCount));
             j += LogicHeader;
+            if (IncludesTilt)
+            {
+                PutFloat(bytes, j, logic.Tilt);
+                j += sizeof(float);
+            }
             for (int i = 0; i < logic.InputCount; i++, j += InputBytes)
             {
                 var input = logic.Inputs[i];
@@ -144,6 +155,7 @@ namespace CnoawaProtocol
                 PutFloat(bytes, j + 24, hit.DiffMs);
                 PutFloat(bytes, j + 28, hit.AtMs);
             }
+            logic.Extensions.CopyTo(bytes.Slice(j));
         }
 
         public static bool TryStamp(byte[] bytes, byte playerId, int round)
@@ -203,6 +215,11 @@ namespace CnoawaProtocol
             if (logic.InputCount > 0) logic.Inputs = new ReplayInput[logic.InputCount];
             if (logic.JudgementCount > 0) logic.Judgements = new ReplayJudgement[logic.JudgementCount];
             j += LogicHeader;
+            if ((flags & HasTilt) != 0)
+            {
+                logic.Tilt = GetFloat(bytes, j);
+                j += sizeof(float);
+            }
             for (int i = 0; i < logic.InputCount; i++, j += InputBytes)
                 logic.Inputs[i] = new ReplayInput
                 {
@@ -216,6 +233,7 @@ namespace CnoawaProtocol
                     Index = Get(bytes, j + 8), HitTimeMs = Get(bytes, j + 12), ColorId = Get(bytes, j + 16),
                     Multiplicity = Get(bytes, j + 20), DiffMs = GetFloat(bytes, j + 24), AtMs = GetFloat(bytes, j + 28)
                 };
+            if ((flags & HasExtensions) != 0) logic.LoadExtensions(bytes.Slice(j));
             return true;
         }
 
@@ -234,7 +252,8 @@ namespace CnoawaProtocol
             if (bytes.Length - j < ExtensionHeader || bytes[j] != Version) return false;
             byte flags = bytes[j + 1];
             bool local = (flags & HasLogic) != 0;
-            if ((flags & ~(HasLogic | Truncated)) != 0 || (local && !allowLogic)) return false;
+            if ((flags & ~(HasLogic | Truncated | HasTilt | HasExtensions)) != 0 || (local && !allowLogic)) return false;
+            if (!local && (flags & (HasTilt | HasExtensions)) != 0) return false;
             int count = Get16(bytes, j + 2);
             j += ExtensionHeader;
             if (count > (local ? MaxLocalColors : MaxNetworkColors) || bytes.Length - j < count * ColorBytes) return false;
@@ -245,7 +264,18 @@ namespace CnoawaProtocol
             if (bytes.Length - j < LogicHeader || !Finite(bytes, j + 4) || !Finite(bytes, j + 8)) return false;
             int inputs = Get16(bytes, j + 12), hits = Get16(bytes, j + 14);
             j += LogicHeader;
-            if (bytes.Length - j != inputs * InputBytes + hits * JudgementBytes) return false;
+            if ((flags & HasTilt) != 0)
+            {
+                if (bytes.Length - j < sizeof(float) || !ValidTilt(GetFloat(bytes, j))) return false;
+                j += sizeof(float);
+            }
+            int tail = j + inputs * InputBytes + hits * JudgementBytes;
+            if (tail > bytes.Length) return false;
+            if ((flags & HasExtensions) != 0)
+            {
+                if (!LogicFrame.ValidExtensions(bytes.Slice(tail))) return false;
+            }
+            else if (tail != bytes.Length) return false;
             for (int i = 0; i < inputs; i++, j += InputBytes)
             {
                 int phase = Get(bytes, j + 16); // 包含三个必须为零的保留字节
@@ -259,6 +289,7 @@ namespace CnoawaProtocol
             return true;
         }
 
+        static bool ValidTilt(float tilt) => Math.Abs(tilt) <= LogicFrame.MaxTilt;
         static int Pair(ushort x, ushort y) => x | (y << 16);
         static ushort Get16(ReadOnlySpan<byte> b, int i) => BinaryPrimitives.ReadUInt16LittleEndian(b.Slice(i));
         static int Get(ReadOnlySpan<byte> b, int i) => BinaryPrimitives.ReadInt32LittleEndian(b.Slice(i));

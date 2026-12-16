@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using CnoawaProtocol;
 using Xunit;
 
@@ -54,9 +55,145 @@ public class TouchFrameTests
     }
 
     [Fact]
+    public void OnlyNonzeroTiltAddsFourBytesAndEachFrameStandsAlone()
+    {
+        var frame = Sample();
+        var logic = frame.Logic!;
+        var flat = frame.Encode();
+        var buffer = new byte[flat.Length + sizeof(float)];
+        const int flags = 38 + 1, afterLogicHeader = 38 + 4 + 16 + 16;
+        foreach (float tilt in new[] { 0.05f, -0.05f, 0f, 0.000001f, -0f })
+        {
+            logic.Tilt = tilt;
+            int size = frame.Encode(buffer);
+            Assert.Equal(tilt == 0f ? flat.Length : buffer.Length, size);
+            Assert.Equal(size, frame.EncodedSize);
+            var bytes = buffer[..size];
+            if (tilt == 0f)
+                Assert.Equal(flat, bytes);
+            else
+            {
+                Assert.Equal((byte)(flat[flags] | 4), bytes[flags]);
+                Assert.Equal(tilt, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(afterLogicHeader)));
+            }
+            Assert.False(TouchFrame.TryStamp(bytes, 1, 1));
+            Assert.True(TouchFrame.TryReadIndex(bytes, out _, out _, out bool hasHits));
+            Assert.True(hasHits);
+            Assert.True(TouchFrame.TryDecode(bytes, out var decoded));
+            Assert.Equal(tilt, decoded!.Logic!.Tilt);
+            Assert.Equal(logic.Inputs[0], Assert.Single(decoded.Logic.Inputs));
+            Assert.Equal(logic.Judgements[0], Assert.Single(decoded.Logic.Judgements));
+            Assert.Equal(bytes, decoded.Encode());
+        }
+    }
+
+    [Fact]
+    public void TiltRequiresACompleteLocalFrameAndInRangeValue()
+    {
+        var frame = new TouchFrame { Logic = new LogicFrame { Tilt = 0.01f } };
+        var bytes = frame.Encode();
+        Assert.Equal(38 + 4 + 16 + 4, bytes.Length);
+        for (int missing = 1; missing <= sizeof(float); missing++)
+            Assert.False(TouchFrame.TryDecode(bytes.AsSpan(0, bytes.Length - missing), out _));
+        foreach (float bad in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0.051f, -0.051f })
+        {
+            frame.Logic.Tilt = bad;
+            Assert.Throws<ArgumentOutOfRangeException>(() => frame.Encode());
+            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(bytes.Length - sizeof(float)), bad);
+            Assert.False(TouchFrame.TryDecode(bytes, out _));
+            Assert.False(TouchFrame.TryReadIndex(bytes, out _, out _, out _));
+        }
+
+        frame.Logic = null;
+        frame.ColorsTruncated = true;
+        var network = frame.Encode();
+        network[39] |= 4;
+        Assert.False(TouchFrame.TryStamp(network, 1, 1));
+        Assert.False(TouchFrame.IsValid(network));
+    }
+
+    [Fact]
+    public void UnknownExtensionsRoundTripAfterJudgementsAndClearWithoutOverhead()
+    {
+        var frame = Sample();
+        var logic = frame.Logic!;
+        logic.Tilt = -0.02f;
+        var original = frame.Encode();
+        logic.AddExtension(0x1234, [0xab, 0xcd]);
+        logic.AddExtension(ushort.MaxValue, []);
+        logic.AddExtension(0x1234, [0xef]);
+        byte[] expected = [.. original, .. Convert.FromHexString("34120200ABCD" + "FFFF0000" + "34120100EF")];
+        expected[39] |= 8;
+        var bytes = frame.Encode();
+        Assert.Equal(expected, bytes);
+        Assert.False(TouchFrame.TryStamp(bytes, 1, 1));
+        Assert.True(TouchFrame.TryReadIndex(bytes, out _, out _, out bool hasHits));
+        Assert.True(hasHits);
+        Assert.True(TouchFrame.TryDecode(bytes, out var decoded));
+        Array.Clear(bytes); // The reader reuses its input buffer.
+        var read = decoded!.Logic!;
+        Assert.True(read.TryGetExtension(0x1234, out var last));
+        Assert.True(last.SequenceEqual([(byte)0xef]));
+        Assert.True(read.TryGetExtension(ushort.MaxValue, out var empty));
+        Assert.True(empty.IsEmpty);
+        Assert.False(read.TryGetExtension(1, out _));
+        Assert.Equal(expected, decoded.Encode());
+        read.ClearExtensions();
+        Assert.False(read.TryGetExtension(0x1234, out _));
+        Assert.Equal(original, decoded.Encode());
+    }
+
+    [Fact]
+    public void InvalidExtensionFlagsIdsAndLengthsFailIndexingAndDecoding()
+    {
+        static void Reject(byte[] bytes)
+        {
+            Assert.False(TouchFrame.TryReadIndex(bytes, out _, out _, out bool hasHits));
+            Assert.False(hasHits);
+            Assert.False(TouchFrame.TryDecode(bytes, out _));
+        }
+
+        var frame = Sample();
+        var prefix = frame.Encode();
+        byte[] field = [1, 0, 2, 0, 11, 22];
+        Reject([.. prefix, .. field]); // Missing flag.
+        prefix[39] |= 8;
+        for (int length = 0; length < field.Length; length++)
+            Reject([.. prefix, .. field[..length]]);
+        Reject([.. prefix, .. field, 0, 0, 0, 0]); // Zero ID after a valid field.
+        Reject([.. prefix, .. field, 2, 0, 255, 255]);
+        frame.Logic = null;
+        var network = frame.Encode();
+        network[39] |= 8;
+        Reject(network);
+        Assert.False(TouchFrame.TryStamp(network, 1, 1));
+    }
+
+    [Fact]
+    public void ExtensionsRespectBothFieldAndFrameSizeLimits()
+    {
+        var frame = new TouchFrame { Logic = new LogicFrame() };
+        var logic = frame.Logic;
+        Assert.Throws<ArgumentOutOfRangeException>(() => logic.AddExtension(0, []));
+        Assert.Throws<ArgumentOutOfRangeException>(() => logic.AddExtension(1, new byte[ushort.MaxValue + 1]));
+        logic.AddExtension(1, new byte[TouchFrame.MaxPayloadSize - frame.EncodedSize - 4]);
+        var bytes = frame.Encode();
+        Assert.Equal(TouchFrame.MaxPayloadSize, bytes.Length);
+        Assert.True(TouchFrame.TryReadIndex(bytes, out _, out _, out bool hasHits));
+        Assert.False(hasHits);
+        logic.AddExtension(2, []);
+        Assert.Throws<ArgumentOutOfRangeException>(() => frame.Encode());
+        Assert.Throws<ArgumentOutOfRangeException>(() => logic.AddExtension(3, new byte[64]));
+    }
+
+    [Fact]
     public void ReusingTheRecordingBufferAndReadingItsIndexAllocatesNothingPerFrame()
     {
         var frame = Sample();
+        var logic = frame.Logic!;
+        logic.Tilt = 0.025f;
+        ReadOnlySpan<byte> data = [1, 2, 3];
+        logic.AddExtension(1, data);
         var bytes = new byte[frame.EncodedSize];
         frame.Encode(bytes);
         Assert.True(TouchFrame.TryReadIndex(bytes, out _, out _, out _));
@@ -64,7 +201,9 @@ public class TouchFrameTests
         long start = GC.GetAllocatedBytesForCurrentThread();
         for (uint i = 0; i < 10000; i++)
         {
-            frame.Logic!.FrameIndex = i;
+            logic.FrameIndex = i;
+            logic.ClearExtensions();
+            logic.AddExtension(1, data);
             frame.Encode(bytes);
             if (TouchFrame.TryReadIndex(bytes, out _, out _, out bool hasHits) && hasHits) indexed++;
         }
@@ -129,10 +268,10 @@ public class TouchFrameTests
             Assert.Equal(length == 38, TouchFrame.IsValid(bytes.AsSpan(0, length)));
         Assert.False(TouchFrame.IsValid([.. bytes, 0]));
         var nonFinite = bytes.ToArray();
-        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(nonFinite.AsSpan(62), float.NaN);
+        BinaryPrimitives.WriteSingleLittleEndian(nonFinite.AsSpan(62), float.NaN);
         Assert.False(TouchFrame.IsValid(nonFinite));
         foreach (var (offset, value) in new (int, byte)[] {
-            (38, 2), (39, 4), (40, 255), (51, 1), // version, flags, color count, reserved
+            (38, 2), (39, 16), (40, 255), (51, 1), // version, flags, color count, reserved
             (70, 255), (90, 0), (91, 1), // count, phase, reserved
             (94, 4), (95, 6), (96, 8), (97, 1) }) // kind, result, flags, reserved
         {
