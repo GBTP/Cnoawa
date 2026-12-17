@@ -317,6 +317,15 @@ namespace CnoawaProtocol
         public PlayerInfo[] Players { get; set; } = System.Array.Empty<PlayerInfo>();
     }
 
+    [MemoryPackable]
+    public partial class WatchRosterMessage
+    {
+        public byte MaxPlayers { get; set; }
+        public byte ServerPlayerId { get; set; } // LAN 服务所在的选手席，0 表示无
+        public byte LocalSeat { get; set; } // 从 1 开始，参赛者为 0。同一账号可有多个观战连接。
+        public int[] UserIds { get; set; } = System.Array.Empty<int>(); // -1 空位，0 为未登录的 LAN 观众
+    }
+
     // === 通用 ===
 
     [MemoryPackable]

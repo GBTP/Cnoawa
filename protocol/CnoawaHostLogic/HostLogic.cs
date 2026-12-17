@@ -115,11 +115,11 @@ namespace Cnoawa.Host
             }
         }
 
-        void RemovePlayerInternal(IHostPlayer player)
+        void RemovePlayerInternal(IHostPlayer player, bool switching = false)
         {
-            if (_watchers.Remove(player.TransportId))
+            if (_watchers.TryGetValue(player.TransportId, out var watcher))
             {
-                _liveViewers.Remove(player.TransportId);
+                UnseatWatcher(watcher);
                 AnnounceWatchers();
                 return;
             }
@@ -146,6 +146,7 @@ namespace Cnoawa.Host
                     OnHostTransferred(RoomId, next);
             }
 
+            if (switching) return;
             if (State == RoomState.Playing)
             {
                 _finishedPlayers.Remove(player.PlayerId);
@@ -213,7 +214,7 @@ namespace Cnoawa.Host
             }
         }
 
-        void AddPlayerInternal(IHostPlayer player)
+        void AddPlayerInternal(IHostPlayer player, bool switching = false)
         {
             byte id = 1;
             var usedIds = _players.Values.Select(p => p.PlayerId).ToHashSet();
@@ -221,6 +222,8 @@ namespace Cnoawa.Host
             player.PlayerId = id;
             _players[player.TransportId] = player;
             if (_archivePlayers) player.SendRaw((byte)MessageType.MatchArchive, new byte[] { 1 });
+            if (!IsMatch || switching) return;
+            SendToPlayer(player, MessageType.WatchRoster, Roster());
             if (_watchers.Count > 0)
                 player.SendRaw((byte)MessageType.WatchPresence, new[] { (byte)_watchers.Count });
         }
@@ -232,6 +235,13 @@ namespace Cnoawa.Host
             {
                 // 观众和已离开的连接不能推动状态机。LAN 自己的消息也映射到最初加入的玩家。
                 if (_disposed) return;
+                if (type == MessageType.SwitchRole)
+                {
+                    if (payload.Length == 1 && (_players.TryGetValue(sender.TransportId, out var connection) ||
+                        _watchers.TryGetValue(sender.TransportId, out connection)))
+                        SwitchRole(connection, (MatchRole)payload[0]);
+                    return;
+                }
                 if (_watchers.TryGetValue(sender.TransportId, out var watcher))
                 {
                     HandleWatcher(watcher, type, payload, receivedMs.GetValueOrDefault());
@@ -679,7 +689,7 @@ namespace Cnoawa.Host
             if (msg == null) return;
 
             var target = _players.Values.FirstOrDefault(p => p.PlayerId == msg.PlayerId);
-            if (target == null || IsCreator(target)) return;
+            if (target == null || IsCreator(target) || target == ServerPlayer) return;
 
             SendToPlayer(target, MessageType.Kick, msg);
             target.Kick();
@@ -884,6 +894,7 @@ namespace Cnoawa.Host
                 CancelTimer(ref _voteTimeoutCts);
                 _players.Clear();
                 _watchers.Clear();
+                Array.Clear(_watchSeats, 0, _watchSeats.Length);
             }
         }
     }

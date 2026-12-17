@@ -125,7 +125,13 @@ public class GameNode
         await conn.RunAsync(lifetime.Token);
     }
 
-    public void DisconnectExistingUser(int userId, int exceptConnId)
+    // 普通登录仍按原规则顶号。观众申请参赛时只能占用空闲账号，不能挤掉其他设备。
+    internal object RoleLock { get; } = new();
+    internal bool HasOtherPlayer(int userId, int exceptConnId) =>
+        _connections.Values.Any(c => c.UserId == userId && c.IsAuthenticated &&
+            !c.IsWatchConnection && c.ConnId != exceptConnId);
+
+    internal void DisconnectExistingUser(int userId, int exceptConnId)
     {
         foreach (var conn in _connections.Values)
         {

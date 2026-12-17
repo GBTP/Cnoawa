@@ -7,7 +7,7 @@ using MemoryPack;
 
 namespace Cnoawa;
 
-public class NodeConnection : IHostPlayer
+public class NodeConnection : IHostPlayer, IMatchRoleConnection
 {
     readonly int _connId;
     readonly TcpClient? _tcp;
@@ -30,6 +30,16 @@ public class NodeConnection : IHostPlayer
     public bool IsAuthenticated { get; private set; }
     public int UserId { get; private set; }
     public bool IsWatchConnection { get; private set; }
+
+    bool IMatchRoleConnection.TrySetSpectator(bool spectator)
+    {
+        lock (_node.RoleLock)
+        {
+            if (!spectator && _node.HasOtherPlayer(UserId, _connId)) return false;
+            IsWatchConnection = spectator;
+            return true;
+        }
+    }
     public int? AuthorizedRoomId { get; private set; }
     public byte PlayerId { get; set; }
     public volatile NodeRoom? CurrentRoom;
@@ -200,8 +210,11 @@ public class NodeConnection : IHostPlayer
         UserId = result.Value.userId;
         AuthorizedRoomId = result.Value.roomId;
 
-        IsAuthenticated = true;
-        if (!watch) _node.DisconnectExistingUser(UserId, _connId);
+        lock (_node.RoleLock)
+        {
+            IsAuthenticated = true;
+            if (!watch) _node.DisconnectExistingUser(UserId, _connId);
+        }
 
         SendMessage(MessageType.AuthResult, new AuthResultMessage
         {

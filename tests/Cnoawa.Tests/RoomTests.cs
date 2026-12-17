@@ -245,7 +245,8 @@ public partial class RoomTests
         Assert.Equal(RoomState.Playing, r.Host.State);
         r.Finish(r.Peers[0]);
         r.Finish(r.Peers[1]);
-        Assert.Single(observer.Messages);
+        Assert.Equal(new[] { MessageType.WatchState, MessageType.WatchRoster },
+            observer.Messages.Select(m => m.Type));
     }
 
     [Fact]
@@ -315,6 +316,69 @@ public partial class RoomTests
         Assert.Equal(RoomState.Downloading, r.Host.State);
         foreach (var player in r.Peers) r.Send(player, MessageType.Ready, new ReadyMessage { IsReady = true });
         Assert.Equal(RoomState.Playing, r.Host.State);
+    }
+
+    [Fact]
+    public void SwitchingSeatsPreservesOthersAndRequiresExplicitHostTransfer()
+    {
+        using var room = new Room(match: true);
+        var host = room.Peers[0];
+        var guest = room.Peers[1];
+        var viewer = new Peer(12);
+        Assert.True(room.Host.TryWatch(viewer));
+        room.Send(guest, MessageType.Ready, new ReadyMessage { IsReady = true });
+        Switch(room, host, MatchRole.Spectator, MatchRole.Unavailable);
+        Switch(room, viewer, MatchRole.Player, MatchRole.Full);
+        Assert.Same(host, room.Host.Creator);
+        Switch(room, host, MatchRole.TransferAndWatch, MatchRole.Spectator);
+        Assert.Same(guest, room.Host.Creator);
+        Assert.Equal(0, host.PlayerId);
+        Switch(room, guest, MatchRole.TransferAndWatch, MatchRole.LastPlayer);
+        Assert.Equal(1, room.Host.PlayerCount);
+
+        WatchRosterMessage Read(Peer peer) => MemoryPackSerializer.Deserialize<WatchRosterMessage>(
+            peer.Messages.Last(m => m.Type == MessageType.WatchRoster).Payload)!;
+        Assert.Equal(1, Read(viewer).LocalSeat);
+        Assert.Equal(2, Read(host).LocalSeat);
+        Assert.Equal(0, Read(guest).LocalSeat);
+        Assert.Equal(Read(guest).UserIds, Read(host).UserIds);
+        Assert.Equal(new[] { 12, 1 }, Read(guest).UserIds.Take(2));
+        room.Host.RemovePlayer(viewer);
+        Assert.Equal(-1, Read(host).UserIds[0]);
+        Assert.Equal(2, Read(host).LocalSeat);
+        Switch(room, host, MatchRole.Player, MatchRole.Player);
+        Assert.Same(guest, room.Host.Creator);
+        Assert.All(Read(host).UserIds, id => Assert.Equal(-1, id));
+        var snap = MemoryPackSerializer.Deserialize<RoomSnapshotMessage>(
+            guest.Messages.Last(m => m.Type == MessageType.RoomSnapshot).Payload)!;
+        Assert.True(snap.Players!.Single(p => p.UserId == guest.UserId).IsReady);
+        Assert.False(snap.Players!.Single(p => p.UserId == host.UserId).IsReady);
+    }
+
+    [Fact]
+    public void RoleChangeCannotEvictViewersOrChangeStartedAndOrdinaryRooms()
+    {
+        using var plain = new Room();
+        Switch(plain, plain.Peers[1], MatchRole.Spectator, MatchRole.Unavailable);
+        using var room = new Room(match: true);
+        var viewers = Enumerable.Range(10, HostLogic.MaxSpectators).Select(i => new Peer(i)).ToList();
+        foreach (var v in viewers) Assert.True(room.Host.TryWatch(v));
+        Switch(room, room.Peers[1], MatchRole.Spectator, MatchRole.Full);
+        room.Send(room.Peers[0], MessageType.EnterChartSelect);
+        room.Host.RemovePlayer(viewers[1]);
+        Switch(room, room.Peers[1], MatchRole.Spectator, MatchRole.Unavailable);
+        Switch(room, viewers[0], MatchRole.Player, MatchRole.Unavailable);
+        Assert.Equal(2, room.Host.PlayerCount);
+        Assert.Equal(RoomState.ChartSelect, room.Host.State);
+    }
+
+    static void Switch(Room room, Peer peer, MatchRole request, MatchRole expected)
+    {
+        var before = peer.Messages.Count;
+        room.Host.HandleMessage(peer, MessageType.SwitchRole, [(byte)request]);
+        var reply = peer.Messages[before];
+        Assert.Equal(MessageType.RoleResult, reply.Type);
+        Assert.Equal((byte)expected, Assert.Single(reply.Payload));
     }
 
     sealed class Room : IDisposable, IRandomLevelProvider

@@ -65,7 +65,7 @@ namespace CnoawaProtocol
         TouchFrame = 0x54,      // 当前帧的完整触点快照，非增量
         WatchResults = 0x55,    // ResultsMessage
         GameplayLoaded = 0x56,
-        WatchAuth = 0x57,       // AuthMessage，仅可观战，不替换同一账号的参赛连接
+        WatchAuth = 0x57,       // AuthMessage，以观众身份连接，不替换同一账号的参赛连接
 
         WatchPresence = 0x58,   // 1 byte，比赛房当前观众数，仅发送给参赛者
 
@@ -80,10 +80,20 @@ namespace CnoawaProtocol
         LiveScore = 0x67,       // 按公共音乐时间采样的全员成绩
         MatchArchive = 0x68,    // 1 byte，比赛房主请求每位选手在自己设备上保留录像
 
+        WatchRoster = 0x69,     // 比赛房内双方共享的观战席
+        SwitchRole = 0x6A,      // 1 byte MatchRole，指定目标身份
+        RoleResult = 0x6B,      // 1 byte MatchRole，成功后先确认再发送新身份的消息
+
         // 心跳
         Ping = 0xF0,
         Pong = 0xF1,
         Error = 0xFF
+    }
+
+    public enum MatchRole : byte
+    {
+        Player, Spectator, TransferAndWatch,
+        Unavailable, Full, LastPlayer, AlreadyPlaying
     }
 
     public enum RoomState : byte

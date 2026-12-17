@@ -154,6 +154,17 @@ public sealed class NodeIntegrationTests
                 Assert.Equal(new byte[] { 1 }, await player.Expect(MessageType.MatchArchive));
             await viewer.Send(MessageType.WatchRoom, join);
             Assert.Equal(2, (await viewer.Expect<WatchStateMessage>(MessageType.WatchState)).Players.Length);
+            var seats = await viewer.Expect<WatchRosterMessage>(MessageType.WatchRoster);
+            Assert.Equal(100, seats.UserIds[seats.LocalSeat - 1]);
+            await guest.Raw(MessageType.SwitchRole, [(byte)MatchRole.Spectator]);
+            Assert.Equal((byte)MatchRole.Spectator, Assert.Single(await guest.Expect(MessageType.RoleResult)));
+            Assert.Single((await guest.Expect<WatchStateMessage>(MessageType.WatchState)).Players);
+            await viewer.Raw(MessageType.SwitchRole, [(byte)MatchRole.Player]);
+            Assert.Equal((byte)MatchRole.AlreadyPlaying, Assert.Single(await viewer.Expect(MessageType.RoleResult)));
+            await guest.Raw(MessageType.SwitchRole, [(byte)MatchRole.Player]);
+            Assert.Equal((byte)MatchRole.Player, Assert.Single(await guest.Expect(MessageType.RoleResult)));
+            Assert.Equal(new byte[] { 1 }, await guest.Expect(MessageType.MatchArchive));
+            Assert.Equal(2, (await guest.Expect<RoomSnapshotMessage>(MessageType.RoomSnapshot)).Players!.Length);
             await registration.SendHeartbeatAsync();
             Assert.Equal(2, registrations);
             Assert.Equal(7, syncedRoom!.Value.GetProperty("roomId").GetInt32());
