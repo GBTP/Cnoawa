@@ -47,6 +47,96 @@ public partial class RoomTests
             new LiveSelectMessage { Primary = primary, Candidate = candidate, Refresh = refresh, Round = round });
 
     [Fact]
+    public void PlayerArchiveIsMatchHostOnlyAndLockedAfterLobby()
+    {
+        using var normal = new Room();
+        normal.Host.HandleMessage(normal.Peers[0], MessageType.MatchArchive, [1]);
+        Assert.DoesNotContain(normal.Peers[1].Messages, m => m.Type == MessageType.MatchArchive);
+        using var r = new Room(2, true);
+        var spectator = new Peer(99);
+        Assert.True(r.Host.TryWatch(spectator));
+        foreach (var peer in new[] { r.Peers[1], spectator })
+            r.Host.HandleMessage(peer, MessageType.MatchArchive, [1]);
+        r.Host.HandleMessage(r.Peers[0], MessageType.MatchArchive, [2]);
+        Assert.DoesNotContain(r.Peers[0].Messages, m => m.Type == MessageType.MatchArchive);
+        r.Host.HandleMessage(r.Peers[0], MessageType.MatchArchive, [1]);
+        foreach (var p in r.Peers)
+            Assert.Equal((byte)1, Assert.Single(p.Messages, m => m.Type == MessageType.MatchArchive).Payload.Single());
+        Assert.DoesNotContain(spectator.Messages, m => m.Type == MessageType.MatchArchive);
+        r.Host.RemovePlayer(r.Peers[1]);
+        var late = new Peer(55);
+        r.Host.HandleJoin(late);
+        Assert.Equal((byte)1, Assert.Single(late.Messages, m => m.Type == MessageType.MatchArchive).Payload.Single());
+        r.Send(r.Peers[0], MessageType.EnterChartSelect);
+        r.Host.HandleMessage(r.Peers[0], MessageType.MatchArchive, [0]);
+        Assert.Single(late.Messages, m => m.Type == MessageType.MatchArchive);
+    }
+
+    [Fact]
+    public void RecordingAllIsPerViewerAndSwitchesWithoutReplayingOrStoppingFeeds()
+    {
+        using var r = new Room(16, true);
+        var recorder = new Peer(71);
+        var single = new Peer(72);
+        Assert.True(r.Host.TryWatch(recorder));
+        Assert.True(r.Host.TryWatch(single));
+        r.Play(true);
+        var select = new LiveSelectMessage { Primary = 1, Round = 1, RecordAll = true };
+        r.Send(recorder, MessageType.LiveSelect, select);
+        Assert.True(recorder.Single<LiveStatusMessage>(MessageType.LiveStatus).AllFeeds);
+        Select(r, single, 1);
+        foreach (var p in r.Peers) r.Load(p);
+        var streams = r.Peers.Select(StreamId).ToArray();
+        Assert.All(streams, s => Assert.True(s > 0));
+        foreach (var p in r.Peers)
+        {
+            var start = Profile(p);
+            r.Send(p, MessageType.LiveStart, start);
+            r.Host.HandleMessage(p, MessageType.LiveFrames, Frames(start, (-2300, SampleLive(0, p.PlayerId), null)));
+        }
+        select.Candidate = 16;
+        r.Send(recorder, MessageType.LiveSelect, select);
+        select.Primary = 16;
+        select.Candidate = 0;
+        r.Send(recorder, MessageType.LiveSelect, select);
+        Assert.Equal(streams, r.Peers.Select(StreamId));
+        Assert.Equal(16, recorder.Messages.Count(m => m.Type == MessageType.LiveFrames));
+        Assert.Equal(16, recorder.Messages.Count(m => m.Type == MessageType.LiveStart));
+        Assert.Single(single.Messages, m => m.Type == MessageType.LiveFrames);
+        r.Host.RemovePlayer(recorder);
+        Assert.Equal(streams[0], StreamId(r.Peers[0]));
+        Assert.All(r.Peers.Skip(1), p => Assert.Equal(0, StreamId(p)));
+        // 局中不能动态打开全员录制。
+        r.Send(single, MessageType.LiveSelect, new LiveSelectMessage { Primary = 1, RecordAll = true, Round = 1 });
+        Assert.False(MemoryPackSerializer.Deserialize<LiveStatusMessage>(
+            single.Messages.Last(m => m.Type == MessageType.LiveStatus).Payload)!.AllFeeds);
+        Assert.All(r.Peers.Skip(1), p => Assert.Equal(0, StreamId(p)));
+    }
+
+    [Fact]
+    public void ReusedRoomNumberCannotResumeThePreviousRoom()
+    {
+        using var old = new Room(2, true);
+        using var next = new Room(2, true);
+        Assert.Equal(old.Host.RoomId, next.Host.RoomId);
+        var viewer = new Peer(72);
+        Assert.True(old.Host.TryWatch(viewer));
+        Select(old, viewer, 1, round: 0);
+        var instance = viewer.Single<LiveStatusMessage>(MessageType.LiveStatus).RoomInstance;
+        Assert.NotEqual(Guid.Empty, instance);
+        old.Host.RemovePlayer(viewer);
+        viewer.Messages.Clear();
+        Assert.True(next.Host.TryWatch(viewer));
+        next.Play(true);
+        next.Send(viewer, MessageType.LiveSelect, new LiveSelectMessage
+            { RoomInstance = instance, Primary = 1, RecordAll = true, Round = 1 });
+        Assert.NotEqual(instance, viewer.Single<LiveStatusMessage>(MessageType.LiveStatus).RoomInstance);
+        foreach (var p in next.Peers) next.Load(p);
+        Assert.All(next.Peers, p => Assert.Equal(0, StreamId(p)));
+        Assert.DoesNotContain(viewer.Messages, m => m.Type == MessageType.LiveStart);
+    }
+
+    [Fact]
     public void LiveSelectionSharesOneFeedAndDetachesWhenLastViewerLeaves()
     {
         using var r = new Room(2, true);

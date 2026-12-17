@@ -51,6 +51,7 @@ namespace Cnoawa.Host
         // 干扰动画的占位时长。动画资源接入后由客户端按自身长度播放，这里只是消息里的上限值。
         const float DistractDuration = 5f;
         bool _disposed;
+        bool _archivePlayers;
 
         readonly object _stateLock = new object();
 
@@ -219,6 +220,7 @@ namespace Cnoawa.Host
             while (usedIds.Contains(id) && id < 255) id++;
             player.PlayerId = id;
             _players[player.TransportId] = player;
+            if (_archivePlayers) player.SendRaw((byte)MessageType.MatchArchive, new byte[] { 1 });
             if (_watchers.Count > 0)
                 player.SendRaw((byte)MessageType.WatchPresence, new[] { (byte)_watchers.Count });
         }
@@ -252,6 +254,15 @@ namespace Cnoawa.Host
 
                     case MessageType.Ready:
                         HandleReady(sender, payload);
+                        break;
+
+                    case MessageType.MatchArchive:
+                        if (IsMatch && State == RoomState.Lobby && IsCreator(sender) &&
+                            payload.Length == 1 && payload[0] <= 1 && _archivePlayers != (payload[0] == 1))
+                        {
+                            _archivePlayers = payload[0] == 1;
+                            _transport.SendToAll((byte)MessageType.MatchArchive, payload);
+                        }
                         break;
 
                     case MessageType.RoomConfig:

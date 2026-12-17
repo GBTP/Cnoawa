@@ -9,7 +9,7 @@ namespace CnoawaProtocol
     // 数量 0xffff 表示沿用，0 表示全部释放。按放变化与判定不能跨包拆开。
     public static class LiveBatch
     {
-        public const byte Version = 1;
+        public const byte Version = 2;
         public const int MaxFrames = 2000000;
         public const int Header = 9;
         public const int MaxRecord = TouchFrame.MaxPayloadSize - Header;

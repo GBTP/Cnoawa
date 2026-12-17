@@ -78,6 +78,7 @@ namespace CnoawaProtocol
         LiveFrames = 0x65,      // 同一选手的连续帧
         LiveEnd = 0x66,         // 末帧确认或视角中断
         LiveScore = 0x67,       // 按公共音乐时间采样的全员成绩
+        MatchArchive = 0x68,    // 1 byte，比赛房主请求每位选手在自己设备上保留录像
 
         // 心跳
         Ping = 0xF0,

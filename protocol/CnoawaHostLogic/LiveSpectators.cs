@@ -13,6 +13,8 @@ namespace Cnoawa.Host
         readonly Dictionary<byte, Feed> _feeds = new Dictionary<byte, Feed>();
         readonly Dictionary<byte, LiveDemandMessage> _demand = new Dictionary<byte, LiveDemandMessage>();
         readonly Dictionary<byte, int> _lastStandings = new Dictionary<byte, int>();
+        // 房号、端口、轮次都可能在重建房间后重复。实例号只在该房间存活期间保持不变。
+        readonly Guid _roomInstance = Guid.NewGuid();
         int _generation;
         double _audioZeroMs;
 
@@ -22,7 +24,7 @@ namespace Cnoawa.Host
             public long Since;
             public int Requests;
             public bool Follows(byte player) => player != 0 &&
-                (Selection.Primary == player || Selection.Candidate == player);
+                (Selection.RecordAll || Selection.Primary == player || Selection.Candidate == player);
         }
 
         // 一个视角只有一条上行。保存近期的原始批次，更早的帧只留判定和按放记录。
@@ -105,7 +107,7 @@ namespace Cnoawa.Host
 
         LiveStatusMessage Status(SnapshotPlayer[]? players = null) => new LiveStatusMessage
         {
-            Round = _round, HostNowMs = StartClock.NowMs, AudioZeroMs = _audioZeroMs,
+            Round = _round, RoomInstance = _roomInstance, HostNowMs = StartClock.NowMs, AudioZeroMs = _audioZeroMs,
             Synchronized = State != RoomState.Playing || _waitingForScenes || _audioZeroMs > 0,
             Players = State == RoomState.Downloading ? players ?? SnapshotPlayers() : Array.Empty<SnapshotPlayer>()
         };
@@ -166,14 +168,23 @@ namespace Cnoawa.Host
             if (type != MessageType.LiveSelect) return;
             var select = _serializer.Deserialize<LiveSelectMessage>(payload);
             if (select == null || select.Round != _round || select.Version != LiveBatch.Version) return;
+            if (select.RoomInstance != Guid.Empty && select.RoomInstance != _roomInstance)
+            {
+                SendToPlayer(watcher, MessageType.LiveStatus, Status());
+                return;
+            }
             if (!_liveViewers.TryGetValue(watcher.TransportId, out var state))
                 _liveViewers[watcher.TransportId] = state = new LiveViewer();
             if (NowMs - state.Since >= 1000) { state.Since = NowMs; state.Requests = 0; }
             if (++state.Requests > 20) return;
             var prior = state.Selection;
+            // 只有开局前才能订阅全员。禁止在局中一次性拉取全房历史。
+            if (_audioZeroMs > 0 && !prior.RecordAll) select.RecordAll = false;
             if (select.Primary == select.Candidate) select.Candidate = 0;
             state.Selection = select;
-            SendToPlayer(watcher, MessageType.LiveStatus, Status());
+            var ack = Status();
+            ack.AllFeeds = select.RecordAll;
+            SendToPlayer(watcher, MessageType.LiveStatus, ack);
             // 一个视角因拥堵或帧缺口终止后，显式重订阅可以开启新代。已正常完赛的流保持封存。
             if (select.Refresh != 0 && state.Follows(select.Refresh) &&
                 _feeds.TryGetValue(select.Refresh, out var failed) && failed.Ended && !failed.CleanEnd &&
@@ -185,7 +196,7 @@ namespace Cnoawa.Host
             void Subscribe(byte id)
             {
                 if (id == 0 || State != RoomState.Playing || _audioZeroMs <= 0 ||
-                    (select.Refresh != id && (prior.Primary == id || prior.Candidate == id))) return;
+                    (select.Refresh != id && (prior.RecordAll || prior.Primary == id || prior.Candidate == id))) return;
                 if (!_feeds.TryGetValue(id, out var feed) || !feed.Replay(watcher, _serializer))
                     SendToPlayer(watcher, MessageType.LiveEnd, new LiveEndMessage
                         { Round = _round, PlayerId = id, Stream = feed?.Stream ?? 0 });

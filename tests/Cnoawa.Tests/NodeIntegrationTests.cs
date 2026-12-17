@@ -149,6 +149,9 @@ public sealed class NodeIntegrationTests
             var join = new JoinRoomMessage { RoomId = 7 };
             await guest.Send(MessageType.JoinMatch, join);
             Assert.True((await guest.Expect<JoinRoomResultMessage>(MessageType.JoinRoomResult)).Success);
+            await creator.Raw(MessageType.MatchArchive, [1]);
+            foreach (var player in new[] { creator, guest })
+                Assert.Equal(new byte[] { 1 }, await player.Expect(MessageType.MatchArchive));
             await viewer.Send(MessageType.WatchRoom, join);
             Assert.Equal(2, (await viewer.Expect<WatchStateMessage>(MessageType.WatchState)).Players.Length);
             await registration.SendHeartbeatAsync();
@@ -258,23 +261,44 @@ public sealed class NodeIntegrationTests
             Assert.Equal(shared, (await lateViewer.Expect<LiveStatusMessage>(MessageType.LiveStatus)).AudioZeroMs);
             Assert.Equal(start.Stream, (await lateViewer.Expect<LiveStartMessage>(MessageType.LiveStart)).Stream);
             Assert.Equal(batch, await lateViewer.Expect(MessageType.LiveFrames));
-            int finalFrame = stress ? await SlowSpectator(key, port, guest, viewer, lateViewer, start, ct) : 1;
+            // 切断已有 WSS，保留 TCP 订阅。重连先用空选择校验房间，再恢复原视角。
+            Assert.NotEqual(Guid.Empty, live.RoomInstance);
+            viewer.Dispose();
+            using var resumed = await Client.Wss(wss, tls, ct);
+            await resumed.Auth(key, 100, watch: true);
+            await resumed.Send(MessageType.WatchRoom, join);
+            var room = await resumed.Expect<WatchStateMessage>(MessageType.WatchState);
+            Assert.Equal(1, room.Round);
+            await resumed.Send(MessageType.LiveSelect, new LiveSelectMessage
+                { Round = room.Round, RoomInstance = live.RoomInstance });
+            var hello = await resumed.Expect<LiveStatusMessage>(MessageType.LiveStatus);
+            Assert.Equal(live.RoomInstance, hello.RoomInstance);
+            Assert.Equal(shared, hello.AudioZeroMs);
+            Assert.False(hello.AllFeeds);
+            selection.RoomInstance = hello.RoomInstance;
+            selection.RecordAll = true;
+            await resumed.Send(MessageType.LiveSelect, selection);
+            Assert.False((await resumed.Expect<LiveStatusMessage>(MessageType.LiveStatus)).AllFeeds);
+            Assert.Equal(start.Stream, (await resumed.Expect<LiveStartMessage>(MessageType.LiveStart)).Stream);
+            Assert.Equal(batch, await resumed.Expect(MessageType.LiveFrames));
+
+            int finalFrame = stress ? await SlowSpectator(key, port, guest, resumed, lateViewer, start, ct) : 1;
             await creator.Send(MessageType.LiveScore, new LiveScoreMessage
                 { Round = 1, AudioMs = 1401, Score = 13000, Combo = 17 });
-            foreach (var watcher in new[] { viewer, lateViewer })
+            foreach (var watcher in new[] { resumed, lateViewer })
             {
                 var score = await watcher.Expect<LiveScoreMessage>(MessageType.LiveScore);
                 Assert.Equal((1, 13000, 17), ((int)score.PlayerId, score.Score, score.Combo));
             }
             await guest.Send(MessageType.LiveEnd, new LiveEndMessage
                 { PlayerId = 2, Round = 1, Stream = start.Stream, Complete = true, NextFrame = finalFrame });
-            foreach (var watcher in new[] { viewer, lateViewer })
+            foreach (var watcher in new[] { resumed, lateViewer })
                 Assert.True((await watcher.Expect<LiveEndMessage>(MessageType.LiveEnd)).Complete);
             await guest.Send(MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 2000 });
             await creator.Send(MessageType.PlayerFinished, new PlayerFinishedMessage { FinalScore = 15000 });
-            foreach (var p in new[] { creator, guest, viewer, lateViewer })
+            foreach (var p in new[] { creator, guest, resumed, lateViewer })
             {
-                var results = await p.Expect<ResultsMessage>(p == viewer || p == lateViewer ? MessageType.WatchResults : MessageType.Results);
+                var results = await p.Expect<ResultsMessage>(p == resumed || p == lateViewer ? MessageType.WatchResults : MessageType.Results);
                 Assert.Equal(new[] { 15000, 2000 }, results.Rankings!.Select(r => r.Score));
             }
             await guest.Send(MessageType.LeaveRoom);
@@ -283,7 +307,7 @@ public sealed class NodeIntegrationTests
             await creator.Expect(MessageType.LeaveRoom);
             Assert.Empty(node.GetRoomInfos());
             Assert.Null(await lateViewer.ReadUntilClosed());
-            Assert.Null(await viewer.ReadUntilClosed());
+            Assert.Null(await resumed.ReadUntilClosed());
         }
         finally
         {

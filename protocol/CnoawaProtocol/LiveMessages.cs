@@ -11,6 +11,8 @@ namespace CnoawaProtocol
         public byte Primary { get; set; }
         public byte Candidate { get; set; }
         public byte Refresh { get; set; }
+        public Guid RoomInstance { get; set; }
+        public bool RecordAll { get; set; }
     }
 
     [MemoryPackable]
@@ -21,6 +23,8 @@ namespace CnoawaProtocol
         public double HostNowMs { get; set; }
         public double AudioZeroMs { get; set; }
         public bool Synchronized { get; set; }
+        public Guid RoomInstance { get; set; }
+        public bool? AllFeeds { get; set; } // 仅在订阅应答中返回实际生效的模式
         public SnapshotPlayer[] Players { get; set; } = Array.Empty<SnapshotPlayer>();
     }
 
